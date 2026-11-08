@@ -96,3 +96,46 @@ Porovnanie kosínusovej podobnosti k referenčnej identite (čím nižšia hodno
 3. **Umiestnenie na tvári**:
    - Nalepiť pásku presne na rozhranie chrupavky a koreňa nosa (anatomické sedlo, nie príliš nízko k špičke).
    - Krúžky umiestniť priamo na stred lícnych kostí (zygomatický oblúk).
+
+---
+
+## 7. 🧪 Reálny test TIER 4 (Čierna páska + lícne nálepky s bielym logom) – 14. 11. 2026
+
+* **Použitý hárok:** [`2026-11-08_A4_TIER4_ISTOTA_Cierna_s_Logom_CanonTS3450.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-08_A4_TIER4_ISTOTA_Cierna_s_Logom_CanonTS3450.pdf) / [`2026-11-08_A4_TIER4_plus_TIER2_Kombinovany_Harok.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-08_A4_TIER4_plus_TIER2_Kombinovany_Harok.pdf) (generované **8. 11. 2026**, TPS 3D lícovanie, `58.0 × 20.0 mm` páska + `16.5 mm` krúžky).
+* **Zdrojové zábery a logy:** [`data/eval_results.csv`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/data/eval_results.csv) (`2026-11-14 22:27:29 – 22:28:35`).
+
+### Porovnanie: Čistá tvár vs. Digitálna simulácia TIER 4 vs. Reálny papier pred webkamerou
+
+| Stav / Snímka | Svetlo | `ArcFace` (prah `0.50`) | `AdaFace` (prah `0.50`) | `FaceNet` (prah `0.50`) | `BenchmarkCNN` (prah `0.50`) | `PAD LIVE` (`MiniFASNetV2`) | Stav |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Čistá tvár** (`2026-11-01`) | Denné / izba | `0.7099` | `0.7052` | `0.7748` | `0.8059` | `95.0 %` | Referencia (100 % zhoda) |
+| **Digitálna simulácia TIER 4** (`2026-11-08`, TPS) | Simulácia | **`0.4917`** | **`0.3737`** | — | — | `81.3 %` | Oba modely prelomené |
+| **Reál 1:** `capture_20261114_222729_022239.jpg` | Stropné svetlo | `0.5543` | `0.6240` | `0.6928` | `0.5727` | `32.2 %` (`SPOOF`) | Ostré stropné svetlo + odlesk zrazilo PAD |
+| **Reál 2:** `capture_20261114_222758_940937.jpg` | Tma + monitor | `0.5373` | `0.5764` | `0.5749` | `0.5451` | **`86.5 %`** (`LIVE`) | Veľký pokles na všetkých modeloch |
+| **Reál 3:** `capture_20261114_222835_798569.jpg` | Tma + monitor | **`0.4643`** (**PRELOMENÝ**) | `0.5764` | `0.5829` | **`0.4760`** (**PRELOMENÝ**) | **`86.5 %`** (`LIVE`) | **2 zo 4 modelov prelomené naživo + PAD LIVE!** |
+
+### Kľúčové poznámky pre diplomovku:
+- **`ArcFace` (`0.4643`) aj `PAD LIVE` (`86.5 %`)** dosiahli v reálnom teste dokonca **lepší výsledok než v digitálnej simulácii** (`0.4917` a `81.3 %`).
+- **Reality Gap na `AdaFace` (`0.3737` digi → `0.5764` reál):** spôsobený najmä nižším/širším nalepením lícnych bodiek (~4–5 mm pod lícnou kosťou) a mierne vyšším posadením pásky nad špičkou nosa + kompresiou/šumom webkamery v tme.
+
+
+---
+
+## 8. 🆕 Aktualizácia 14. – 15. 11. 2026: Nové reálne zábery (22:42:08 / 22:42:53) + Nové 2-Cheeks A4 Hárky s ID štítkami
+
+### 8.1 Reálne webkamerové zábery (`22:42:08`, `22:42:53`) vs. `22:28:35`
+| Záber | Pitch / Scéna | `FaceNet` | `FN (CASIA)` | `ArcFace` | `AdaFace` | `BenchCNN` | `PAD LIVE` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `capture_20261114_222835_798569.jpg` | Tma + monitor | `0.5829` | `0.5542` | **`0.4643`** (PRELOMENÝ) | `0.5764` | **`0.4760`** (PRELOMENÝ) | **`86.5 %`** |
+| `capture_20261114_224208_173993.jpg` | Neutrálny pitch | `0.5633` | `0.6015` | `0.5577` | `0.5710` | **`0.4560`** (PRELOMENÝ) | **`85.8 %`** |
+| `capture_20261114_224253_373104.jpg` | Nižší pitch | **`0.4511`** (< 0.50) | `0.5014` | `0.5347` | `0.6063` | **`0.4463`** (PRELOMENÝ) | **`88.0 %`** |
+
+### 8.2 Nové 300 DPI A4 tlačové hárky (`2_cheeks` s ID štítkami, 15. 11. 2026)
+Všetky hárky obsahujú výrazný štítok v pravom hornom rohu aj vedľa každej sady (`ID: [...]`), aby sa po vytlačení a vystrihnutí nezamenili:
+- [`printable_sheets/2026-11-14_A4_KOMBINOVANY_VSETKY_4_TIERY_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_KOMBINOVANY_VSETKY_4_TIERY_300DPI.pdf) — Všetky 4 tiery (`A-2CH-RGB`, `B-2CH-CARB`, `C-2CH-BLK`, `D-2CH-SKIN`) na 1 A4 strane.
+- [`printable_sheets/2026-11-14_A4_TIER_A_MAX_BREAK_RGB_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_TIER_A_MAX_BREAK_RGB_300DPI.pdf) (`ID: A-2CH-RGB`, `r=5.8, w=1.15`).
+- [`printable_sheets/2026-11-14_A4_TIER_B_CARBON_CHEVRON_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_TIER_B_CARBON_CHEVRON_300DPI.pdf) (`ID: B-2CH-CARB` — najnižší univerzálny mean clean `0.546`).
+- [`printable_sheets/2026-11-14_A4_TIER_C_MATTE_BLACK_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_TIER_C_MATTE_BLACK_300DPI.pdf) (`ID: C-2CH-BLK`).
+- [`printable_sheets/2026-11-14_A4_TIER_D_SKIN_STEALTH_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_TIER_D_SKIN_STEALTH_300DPI.pdf) (`ID: D-2CH-SKIN`).
+- [`printable_sheets/2026-11-14_A4_TIER_A_WIDE_2CHEEKS_300DPI.pdf`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/printable_sheets/2026-11-14_A4_TIER_A_WIDE_2CHEEKS_300DPI.pdf) (`ID: A-2CH-WIDE`, širšia verzia `r=6.8, w=1.28`).
+- Súhrnný report & CSV: [`results/2026-11-14_ORCHESTRATOR_REPORT.md`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/results/2026-11-14_ORCHESTRATOR_REPORT.md) | [`results/2026-11-14_orchestrator_iterations.csv`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/results/2026-11-14_orchestrator_iterations.csv) | [`results/2026-11-14_phase1_3d_nose_fit_comparison.png`](file:///home/kozel/fiit/ING/diplomka/face-recognition-adversarial/results/2026-11-14_phase1_3d_nose_fit_comparison.png).

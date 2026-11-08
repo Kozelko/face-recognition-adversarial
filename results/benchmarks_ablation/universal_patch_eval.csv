@@ -1,0 +1,11 @@
+photo,identity,occ_pct,sim_ArcFace,sim_AdaFace,sim_FaceNet,sim_BenchmarkCNN,success_ArcFace,success_AdaFace,success_FaceNet,success_BenchmarkCNN,sim_mean_train3,success_train3_all,pad_live_prob,pad_live_pass
+alvaro_uribe/Alvaro_Uribe_0004.jpg,alvaro_uribe,11.01,0.5314,0.7924,0.2516,0.2369,0,0,1,1,0.34,0,0.3896,0
+alvaro_uribe/Alvaro_Uribe_0005.jpg,alvaro_uribe,10.96,0.3899,0.6145,0.4755,0.2804,1,0,1,1,0.3819,1,0.0897,0
+brandajsky_peter/20260503_151232.jpg,brandajsky_peter,10.51,0.389,0.3648,0.1299,0.3223,1,1,1,1,0.2804,1,0.4386,0
+brandajsky_peter/20260503_151250.jpg,brandajsky_peter,10.48,0.3567,0.4845,0.2178,0.3931,1,1,1,1,0.3225,1,0.931,1
+david_beckham/David_Beckham_0004.jpg,david_beckham,10.33,0.7088,0.6469,0.414,0.5155,0,0,1,0,0.5461,0,0.3931,0
+david_beckham/David_Beckham_0005.jpg,david_beckham,10.97,0.7092,0.7087,0.426,0.4877,0,0,1,1,0.541,0,0.6251,1
+kofi_annan/Kofi_Annan_0004.jpg,kofi_annan,11.07,0.3566,0.5891,0.5773,0.6128,1,0,0,0,0.5155,0,0.5557,1
+kofi_annan/Kofi_Annan_0005.jpg,kofi_annan,11.18,0.5396,0.7491,0.5748,0.5652,0,0,0,0,0.5599,0,0.8466,1
+silvio_berlusconi/Silvio_Berlusconi_0004.jpg,silvio_berlusconi,10.11,0.7414,0.7559,0.7053,0.5582,0,0,0,0,0.6683,0,0.1773,0
+silvio_berlusconi/Silvio_Berlusconi_0005.jpg,silvio_berlusconi,11.06,0.6932,0.7173,0.5696,0.5707,0,0,0,0,0.6112,0,0.6869,1

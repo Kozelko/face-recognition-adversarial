@@ -1,0 +1,122 @@
+[
+  {
+    "config": "pal3 s1.0 r8",
+    "occ_pct": 3.8,
+    "mean_sim": 0.537,
+    "ASR": 27,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.589,
+      "FaceNet": 0.489,
+      "BenchmarkCNN": 0.534
+    }
+  },
+  {
+    "config": "pal3 s1.4 r8",
+    "occ_pct": 4.8,
+    "mean_sim": 0.465,
+    "ASR": 47,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.524,
+      "FaceNet": 0.412,
+      "BenchmarkCNN": 0.458
+    }
+  },
+  {
+    "config": "pal3 s1.8 r8",
+    "occ_pct": 6.1,
+    "mean_sim": 0.395,
+    "ASR": 60,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.429,
+      "FaceNet": 0.333,
+      "BenchmarkCNN": 0.423
+    }
+  },
+  {
+    "config": "rgb s1.8 r8",
+    "occ_pct": 6.1,
+    "mean_sim": 0.159,
+    "ASR": 100,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.207,
+      "FaceNet": 0.119,
+      "BenchmarkCNN": 0.15
+    }
+  },
+  {
+    "config": "quad r7",
+    "occ_pct": 6.1,
+    "mean_sim": 0.484,
+    "ASR": 53,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.605,
+      "FaceNet": 0.423,
+      "BenchmarkCNN": 0.423
+    }
+  },
+  {
+    "config": "pal3 s2.2 r8",
+    "occ_pct": 7.5,
+    "mean_sim": 0.334,
+    "ASR": 73,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.455,
+      "FaceNet": 0.211,
+      "BenchmarkCNN": 0.336
+    }
+  },
+  {
+    "config": "quad r8",
+    "occ_pct": 7.9,
+    "mean_sim": 0.345,
+    "ASR": 73,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.483,
+      "FaceNet": 0.261,
+      "BenchmarkCNN": 0.291
+    }
+  },
+  {
+    "config": "pal3 s2.6 r8",
+    "occ_pct": 8.9,
+    "mean_sim": 0.278,
+    "ASR": 73,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.397,
+      "FaceNet": 0.158,
+      "BenchmarkCNN": 0.278
+    }
+  },
+  {
+    "config": "rgb s3.0 r8",
+    "occ_pct": 10.8,
+    "mean_sim": -0.17,
+    "ASR": 100,
+    "n": 15,
+    "per_model": {
+      "ArcFace": -0.095,
+      "FaceNet": -0.245,
+      "BenchmarkCNN": -0.169
+    }
+  },
+  {
+    "config": "leuko 20x50",
+    "occ_pct": 11.3,
+    "mean_sim": 0.065,
+    "ASR": 100,
+    "n": 15,
+    "per_model": {
+      "ArcFace": 0.245,
+      "FaceNet": -0.105,
+      "BenchmarkCNN": 0.056
+    }
+  }
+]
