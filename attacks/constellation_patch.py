@@ -66,6 +66,10 @@ def extract_landmarks(image_tensor: torch.Tensor, mtcnn=None, return_mesh: bool 
             import cv2
             mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR))
             res = landmarker.detect(mp_img)
+            if not (res.face_landmarks and len(res.face_landmarks) > 0) and max(img_np.shape[:2]) < 200:
+                img_up = cv2.resize(img_np, (224, 224), interpolation=cv2.INTER_CUBIC)
+                mp_img_up = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(img_up, cv2.COLOR_RGB2BGR))
+                res = landmarker.detect(mp_img_up)
             if res.face_landmarks and len(res.face_landmarks) > 0:
                 raw = res.face_landmarks[0]
                 pts_3d = [(float(p.x * 112.0), float(p.y * 112.0), float(p.z * 112.0)) for p in raw]

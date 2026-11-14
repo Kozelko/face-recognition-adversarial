@@ -56,6 +56,7 @@ from attacks.hybrid_patch import (
     _eot_grid,
     _patch_placement_jitter,
     _camera_pipeline,
+    printer_inkjet_forward,
     _quantize_to_palette,
     derive_mm_per_px,
     build_printable_payload,
@@ -82,18 +83,18 @@ PRINTABLE_ANCHORS = [
 # ArcFace (iResNet50 Angular Margin) a AdaFace (Quality-Adaptive Margin) tvoria základ >90 % produkčných
 # systémov (InsightFace, KYC, hraničné kontroly, CCTV) a majú najhustejšie uhlové zhluky na hypersfére.
 DEFAULT_ARCH_PRIORS = {
-    "ArcFace": 4.60,
-    "AdaFace": 2.45,
-    "FaceNet": 1.15,
-    "FaceNet (CASIA)": 2.15,
-    "BenchmarkCNN": 1.35,
-    "BenchmarkCNN (Finetuned)": 1.35,
+    "ArcFace": 3.80,
+    "AdaFace": 4.80,
+    "FaceNet": 3.10,
+    "FaceNet (CASIA)": 3.10,
+    "BenchmarkCNN": 1.70,
+    "BenchmarkCNN (Finetuned)": 1.70,
 }
 
 DEFAULT_MARGIN_LOW = 0.22   # prísna hranica pre bezpečnú rezervu pod prahom 0.50 pri fyzickej tlači
 
-# Priehľadnosť materiálu (0.94 zabezpečuje plný kontrast matného papiera pri zachovaní fotometrie).
-PATCH_BLEND_FACTOR = 0.94
+# Priehľadnosť materiálu (0.99 = 100% nepriehľadný fyzický papier pri zachovaní fotometrie).
+PATCH_BLEND_FACTOR = 0.99
 
 
 def _anchors_tensor(device):
@@ -189,7 +190,8 @@ def _eot_forward(canvas: torch.Tensor, image: torch.Tensor, full_mask: torch.Ten
     trans_img_sh = F.grid_sample(img_sh_r, grid, mode="bilinear", padding_mode="border", align_corners=False)
     trans_mask = F.grid_sample(mask_r, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
     trans_mask = torch.clamp(trans_mask, 0.0, 1.0)
-    adv = (1.0 - trans_mask) * trans_img_sh + trans_mask * trans_canvas
+    trans_canvas_ink = printer_inkjet_forward(trans_canvas)
+    adv = (1.0 - trans_mask) * trans_img_sh + trans_mask * trans_canvas_ink
     base = _camera_pipeline(trans_image.contiguous())
     return _camera_pipeline(adv), base
 
@@ -242,7 +244,8 @@ def apply_patch_set(patches: dict, image: torch.Tensor, landmarks=None, mtcnn=No
                     strip_ox: float = 0.0, strip_oy: float = 0.0,
                     left_ox: float = 0.0, left_oy: float = 0.0,
                     right_ox: float = 0.0, right_oy: float = 0.0,
-                    chin_ox: float = 0.0, chin_oy: float = 0.0) -> tuple:
+                    chin_ox: float = 0.0, chin_oy: float = 0.0,
+                    glabella_scale: float = 0.75) -> tuple:
     """
     Aplikuje NATRÉNOVANÚ sadu patchov (info["patches"] z tréningu) na NOVÚ
     fotku — iná identita/frame než v tréningu (univerzálny patch, held-out eval).
@@ -263,6 +266,7 @@ def apply_patch_set(patches: dict, image: torch.Tensor, landmarks=None, mtcnn=No
         left_ox=left_ox, left_oy=left_oy,
         right_ox=right_ox, right_oy=right_oy,
         chin_ox=chin_ox, chin_oy=chin_oy,
+        glabella_scale=glabella_scale,
     )
     full_mask = full_mask.to(device)
     full_relief = full_relief.to(device)
@@ -304,12 +308,12 @@ def ensemble_hybrid_patch_attack(
     output_path: str | None = None,
     mm_per_px: float | None = None,
     seed: int | None = None,
-    grad_avg: bool = False,
-    momentum: float = 0.0,
-    input_diversity: bool = False,
-    feature_weight: float = 0.0,
+    grad_avg: bool = True,
+    momentum: float = 0.90,
+    input_diversity: bool = True,
+    feature_weight: float = 0.55,
     feature_margin: float = 0.5,
-    update_rule: str = "adam",
+    update_rule: str = "sign",
     multiscale: bool = True,
     ti_kernel: int = 5,
     strip_ox: float = 0.0,
@@ -324,10 +328,16 @@ def ensemble_hybrid_patch_attack(
     offset_y: float = 0.0,
     palette: list | None = None,
     logo_mask: torch.Tensor | None = None,
-    gallery_centroids: dict[str, torch.Tensor] | None = None,
+    gallery_centroids: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     arch_priors: dict[str, float] | None = None,
-    impostor_centroids: dict[str, torch.Tensor] | None = None,
+    impostor_centroids: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     impostor_weight: float = 0.45,
+    eot_batch: int = EOT_BATCH,
+    init_mode: str = "zeros",
+    init_patches: dict[str, torch.Tensor] | None = None,
+    shared_dot: bool = False,
+    frozen_keys: set[str] | list[str] | tuple[str, ...] | None = None,
+    glabella_scale: float = 0.75,
 ) -> tuple:
     """
     BioMesh-SpecPatch: Ensemblový 3D-geometrický frekvenčne-ukotvený hybridný útok (Téza D).
@@ -381,6 +391,7 @@ def ensemble_hybrid_patch_attack(
             left_ox=left_ox, left_oy=left_oy,
             right_ox=right_ox, right_oy=right_oy,
             chin_ox=chin_ox, chin_oy=chin_oy,
+            glabella_scale=glabella_scale,
         )
         full_mask_d = full_mask.to(device)
         full_relief_d = full_relief.to(device)
@@ -391,25 +402,17 @@ def ensemble_hybrid_patch_attack(
     margin = {name: float((margin_low or {}).get(name, DEFAULT_MARGIN_LOW)) for name in models}
     targets = targets or {}
 
-    # Automatické načítanie impostor centroidov (David Beckham / cudzí klaster) pre Bod 2
+    # Všeobecná inicializácia impostor centroidov (pre ľubovoľnú identitu: najvzdialenejší klaster z galérie)
+    gallery_bank = None
     if impostor_centroids is None and impostor_weight > 0.0:
         try:
             import os
             gal_path = os.path.join(os.path.dirname(__file__), "..", "data", "gallery_centroids.pt")
             if os.path.exists(gal_path):
                 c_data = torch.load(gal_path, map_location=device, weights_only=False)
-                g_dict = c_data.get("galleries", c_data)
-                imp_dict = {}
-                for m_name in models:
-                    if m_name in g_dict:
-                        for id_name, id_vec in g_dict[m_name].items():
-                            if "peter" not in id_name.lower() and "brandajsky" not in id_name.lower():
-                                imp_dict[m_name] = id_vec.to(device)
-                                break
-                if imp_dict:
-                    impostor_centroids = imp_dict
+                gallery_bank = c_data.get("galleries", c_data)
         except Exception:
-            impostor_centroids = None
+            gallery_bank = None
 
     is_rgb = any(k in strip_style.lower() for k in ("rgb", "farebn", "art", "adversarial")) or (palette is not None)
     if is_rgb and palette is None:
@@ -425,9 +428,9 @@ def ensemble_hybrid_patch_attack(
         base_strip = torch.tensor([0.45, 0.45, 0.48], device=device).view(1, 3, 1, 1)
         base_dot = torch.tensor([0.35, 0.20, 0.08], device=device).view(1, 3, 1, 1)
     else:
-        # Športová čierna páska + čierne športové nálepky
-        base_strip = torch.tensor([-0.52, -0.52, -0.50], device=device).view(1, 3, 1, 1)
-        base_dot = torch.tensor([-0.50, -0.50, -0.48], device=device).view(1, 3, 1, 1)
+        # Sýta športová čierna páska + čierne športové nálepky s výrazným kontrastom
+        base_strip = torch.tensor([-0.68, -0.68, -0.66], device=device).view(1, 3, 1, 1)
+        base_dot = torch.tensor([-0.66, -0.66, -0.64], device=device).view(1, 3, 1, 1)
 
     # Jemná diagonálna karbónová textúra pre športové čierne varianty
     def _make_carbon_weave(th_c: int, tw_c: int, amp: float = 0.06) -> torch.Tensor:
@@ -453,32 +456,106 @@ def ensemble_hybrid_patch_attack(
             tex = apply_logo_emblem(tex, key, logo_mask, strip_style=strip_style, is_rgb=is_rgb)
         return tex
 
-    active_keys = [k for k in ("strip", "left_dot", "right_dot", "chin_dot") if geo[0][3].get(k) is not None]
-    params = nn.ParameterDict()
-    for key in active_keys:
-        th, tw = _tex_size_for(key)
-        if multiscale:
-            c_h, c_w = (12, 30) if key == "strip" else (12, 12)
-            m_h, m_w = (24, 60) if key == "strip" else (24, 24)
-            params[f"{key}_coarse"] = nn.Parameter(torch.zeros((1, 3, c_h, c_w), device=device))
-            params[f"{key}_mid"] = nn.Parameter(torch.zeros((1, 3, m_h, m_w), device=device))
+    def _build_illusion_prior(key: str, h_p: int, w_p: int) -> torch.Tensor:
+        """
+        Štrukturálny 'fake-brow / false-feature' prior (inšpirovaný AdvHat/pareidolia):
+        vytvára vysokokontrastné pseudo-obočie a nosový tieň v coarse mierke tak,
+        aby už v iter=0 narúšal CNN filtre tváre.
+        """
+        yy = torch.linspace(-1.0, 1.0, h_p, device=device).view(1, 1, h_p, 1)
+        xx = torch.linspace(-1.0, 1.0, w_p, device=device).view(1, 1, 1, w_p)
+        if key == "strip":
+            brow = -0.55 * torch.exp(-((yy + 0.35) ** 2) / 0.14) * torch.cos(math.pi * xx * 1.4)
+            bridge = 0.45 * torch.exp(-(xx ** 2) / 0.08) - 0.35 * torch.exp(-((yy - 0.45) ** 2) / 0.12)
+            r = brow + 0.4 * bridge
+            g = 0.85 * brow - 0.3 * bridge
+            b = -0.65 * brow + 0.5 * bridge
+            pat = torch.cat([r, g, b], dim=1)
         else:
-            params[key] = nn.Parameter(torch.zeros((1, 3, th, tw), device=device))
+            eye = -0.60 * torch.exp(-(xx ** 2 + yy ** 2) / 0.22) + 0.45 * torch.sin(math.pi * xx * 1.5) * torch.cos(math.pi * yy)
+            pat = torch.cat([eye, 0.7 * eye, -0.8 * eye], dim=1)
+        return pat.clamp(-0.65, 0.65)
+
+    active_keys = [k for k in ("strip", "left_dot", "right_dot", "chin_dot", "glabella_dot") if geo[0][3].get(k) is not None]
+    frozen_set = set(frozen_keys or ())
+    frozen_tex: dict[str, torch.Tensor] = {}
+    for key in active_keys:
+        if key in frozen_set and init_patches and init_patches.get(key) is not None:
+            t_f = init_patches[key].to(device=device, dtype=torch.float32)
+            if t_f.dim() == 3:
+                t_f = t_f.unsqueeze(0)
+            frozen_tex[key] = t_f.detach()
+
+    train_keys = [k for k in active_keys if k not in frozen_tex]
+    key_to_pg = {k: ("dot" if (shared_dot and k != "strip") else k) for k in train_keys}
+    param_groups = []
+    for k in train_keys:
+        pg = key_to_pg[k]
+        if pg not in param_groups:
+            param_groups.append(pg)
+
+    params = nn.ParameterDict()
+    for pg in param_groups:
+        ref_key = "strip" if pg == "strip" else next((k for k in train_keys if key_to_pg[k] == pg), "left_dot")
+        th, tw = _tex_size_for(ref_key)
+        init_ref = base_strip if pg == "strip" else base_dot
+        src_init = None
+        if init_patches:
+            if pg in init_patches and init_patches[pg] is not None:
+                src_init = init_patches[pg]
+            elif pg == "dot":
+                src_init = next((init_patches[k] for k in train_keys if k != "strip" and k in init_patches and init_patches[k] is not None), None)
+            elif ref_key in init_patches and init_patches[ref_key] is not None:
+                src_init = init_patches[ref_key]
+
+        if multiscale:
+            c_h, c_w = (16, 44) if pg == "strip" else (16, 16)
+            m_h, m_w = (32, 88) if pg == "strip" else (32, 32)
+            c0 = torch.zeros((1, 3, c_h, c_w), device=device)
+            if src_init is not None:
+                p_src = src_init.to(device=device, dtype=torch.float32)
+                if p_src.dim() == 3:
+                    p_src = p_src.unsqueeze(0)
+                c0 = (F.interpolate(p_src, size=(c_h, c_w), mode="bilinear", align_corners=False) - init_ref).clamp(-0.90, 0.90)
+            elif init_mode == "illusion":
+                c0 = _build_illusion_prior(pg, c_h, c_w)
+            params[f"{pg}_coarse"] = nn.Parameter(c0)
+            params[f"{pg}_mid"] = nn.Parameter(torch.zeros((1, 3, m_h, m_w), device=device))
+        else:
+            p0 = torch.zeros((1, 3, th, tw), device=device)
+            if src_init is not None:
+                p_src = src_init.to(device=device, dtype=torch.float32)
+                if p_src.dim() == 3:
+                    p_src = p_src.unsqueeze(0)
+                p0 = (F.interpolate(p_src, size=(th, tw), mode="bilinear", align_corners=False) - init_ref).clamp(-0.90, 0.90)
+            elif init_mode == "illusion":
+                p0 = _build_illusion_prior(pg, th, tw)
+            params[pg] = nn.Parameter(p0)
     param_list = [params[k] for k in params]
+    if not param_list:
+        raise ValueError("frozen_keys zablokovali všetky aktívne oblasti patchu — nezostal žiadny trénovateľný parameter.")
 
     opt = torch.optim.Adam(param_list, lr=lr, betas=(0.85, 0.999))
 
     def _current_patches():
         out = {}
+        computed: dict[str, torch.Tensor] = {}
         for key in active_keys:
-            init = base_strip if key == "strip" else base_dot
+            if key in frozen_tex:
+                out[key] = frozen_tex[key]
+                continue
+            pg = key_to_pg[key]
+            if pg in computed:
+                out[key] = computed[pg]
+                continue
+            init = base_strip if pg == "strip" else base_dot
             th, tw = _tex_size_for(key)
             if multiscale:
-                c_up = F.interpolate(params[f"{key}_coarse"], size=(th, tw), mode="bicubic", align_corners=False)
-                m_up = F.interpolate(params[f"{key}_mid"], size=(th, tw), mode="bicubic", align_corners=False)
-                delta = _gblur_fixed(0.95 * c_up + 0.78 * m_up, sigma=0.75)
+                c_up = F.interpolate(params[f"{pg}_coarse"], size=(th, tw), mode="bicubic", align_corners=False)
+                m_up = F.interpolate(params[f"{pg}_mid"], size=(th, tw), mode="bicubic", align_corners=False)
+                delta = _gblur_fixed(0.95 * c_up + 0.85 * m_up, sigma=0.45)
             else:
-                delta = params[key]
+                delta = params[pg]
 
             if not is_rgb:
                 delta_lum = delta.mean(dim=1, keepdim=True)
@@ -492,16 +569,17 @@ def ensemble_hybrid_patch_attack(
                 elif strip_style in ["clear_silicone", "clear"]:
                     raw = torch.clamp(init + delta_lum * 0.80 + delta_wb * v_wb * 0.22 + delta_chr * 0.22, -0.60, 0.92)
                 else:
-                    # Skutočná tmavá športová / karbónová paleta (žiadne biele/žlté fľaky, zachovaný silný kontrast [-0.98, +0.14])
-                    weave = carbon_weave_strip if key == "strip" else carbon_weave_dot
+                    # Sýta tmavá športová paleta s hlbokou čiernou a ostrým kontrastom [-0.98, +0.40]
+                    weave = carbon_weave_strip if pg == "strip" else carbon_weave_dot
                     c_dark = init + weave
-                    raw = c_dark + delta_lum * 0.78 + delta_wb * v_wb * 0.16 + delta_chr * 0.16
-                    raw = torch.clamp(raw, -0.98, 0.14)
+                    raw = c_dark + delta_lum * 0.88 + delta_wb * v_wb * 0.18 + delta_chr * 0.18
+                    raw = torch.clamp(raw, -0.98, 0.40)
             else:
                 # Plný tlačiteľný RGB rozsah bez klipovania na extrémne +-1.0
                 raw = torch.clamp(init + delta, -0.96, 0.96)
 
             raw = _prep_tex(raw, key)
+            computed[pg] = raw
             out[key] = raw
         return out
 
@@ -534,6 +612,29 @@ def ensemble_hybrid_patch_attack(
     def _orig_raw(base_idx, model_name):
         return _orig_emb_and_raw(base_idx, model_name)[1]
 
+    if impostor_centroids is None and impostor_weight > 0.0:
+        imp_list = []
+        for g_idx in range(len(geo)):
+            imp_auto = {}
+            for m_name in models:
+                orig_vec = _orig_emb(g_idx, m_name)
+                chosen_imp = None
+                if gallery_bank and m_name in gallery_bank:
+                    min_s = float("inf")
+                    for _, id_vec in gallery_bank[m_name].items():
+                        v = id_vec.to(orig_vec.device)
+                        if v.dim() == 1:
+                            v = v.unsqueeze(0)
+                        cs = float(F.cosine_similarity(orig_vec, v).mean().item())
+                        if cs < min_s and cs < 0.70:
+                            min_s = cs
+                            chosen_imp = v
+                if chosen_imp is None:
+                    chosen_imp = F.normalize(-0.55 * orig_vec + 0.45 * torch.roll(orig_vec, shifts=17, dims=-1), p=2, dim=-1)
+                imp_auto[m_name] = chosen_imp.detach()
+            imp_list.append(imp_auto)
+        impostor_centroids = imp_list if len(geo) > 1 else imp_list[0]
+
     def _flat_grads(grads, smooth: bool = False, norm_per_tensor: bool = True):
         flats = []
         for p, g in zip(param_list, grads):
@@ -551,7 +652,8 @@ def ensemble_hybrid_patch_attack(
     n_params = sum(p.numel() for p in param_list)
     mom_flat = torch.zeros(n_params, device=device) if (use_ga and momentum > 0.0) else None
     batch_photos = min(3, len(geo)) if len(geo) > 1 else 1
-    eot_k = max(3, EOT_BATCH // batch_photos)
+    eot_k = max(3, int(eot_batch) // batch_photos)
+    adam_start_it = int(num_iter * 0.65) if update_rule == "sign_adam" else num_iter + 1
 
     # --- Optimalizácia (zmrazenie váh CNN modelov šetrí ~650 MB .grad bufferov a dL/dW autograd) ---
     saved_grad_flags: list[tuple[nn.Parameter, bool]] = []
@@ -571,6 +673,8 @@ def ensemble_hybrid_patch_attack(
 
         if len(geo) == 1:
             selected_indices = [0]
+        elif isinstance(gallery_centroids, list) or isinstance(impostor_centroids, list) or len(geo) >= 8:
+            selected_indices = torch.randperm(len(geo))[:batch_photos].tolist()
         else:
             aux_perm = [i + 1 for i in torch.randperm(len(geo) - 1)[:max(1, batch_photos - 1)].tolist()]
             selected_indices = [0] + aux_perm
@@ -596,18 +700,17 @@ def ensemble_hybrid_patch_attack(
 
             step_batches.append((idx, model_input, base_warps, clean_input))
 
-        # Regularizátory (pre plné RGB bez palety netlačíme farby k béžovým anchorom)
+        # Regularizátory (plné RGB bez palety a bez ink_save tlmenia kontrastu)
         tv = sum(_tv_loss(p) for p in patches.values()) / max(1, len(patches))
         reg = sum(p.pow(2).mean() for p in params.values()) / max(1, len(params))
         if is_rgb and palette is None:
-            ink_save = sum(F.relu(0.05 - p.mean()) for p in patches.values()) / max(1, len(patches))
-            reg_total = tv_weight * tv + reg_weight * reg + 0.045 * ink_save
+            reg_total = tv_weight * tv + reg_weight * reg
         else:
             nps = sum(_nps_loss(p) for p in patches.values()) / max(1, len(patches))
             nat = sum(_naturalness_loss(p) for p in patches.values()) / max(1, len(patches))
             reg_total = nps_weight * nps + tv_weight * tv + naturalness_weight * nat + reg_weight * reg
 
-        # PAD-AWARE penalizácia (chráni liveness >= 0.64 bez VRAM preťaženia GPU)
+        # PAD-AWARE adaptívna hinge penalizácia (target LIVE >= 0.80 bez plytvania rozpočtom nad prahom)
         pad_term = None
         pad_score = None
         if pad_model is not None:
@@ -615,8 +718,7 @@ def ensemble_hybrid_patch_attack(
                 pad_eot_s = pad_model(step_batches[0][1]).mean()
                 pad_clean_s = pad_model(step_batches[0][3]).mean()
                 pad_score = 0.60 * pad_clean_s + 0.40 * pad_eot_s
-                target_pad = min(0.65, max(0.58, pad_baseline - 0.05)) if pad_baseline is not None else 0.62
-                pad_term = pad_weight * (F.relu(target_pad - pad_clean_s) + 0.6 * F.relu(0.55 - pad_eot_s))
+                pad_term = pad_weight * (F.relu(0.83 - pad_clean_s) + 0.6 * F.relu(0.76 - pad_eot_s))
             except Exception:
                 pad_term = None
 
@@ -698,12 +800,20 @@ def ensemble_hybrid_patch_attack(
 
                 sim_clean = F.cosine_similarity(orig_emb, clean_emb).mean()
                 sim = 0.60 * sim_eot + 0.40 * sim_clean
-                if gallery_centroids and name in gallery_centroids and gallery_centroids[name] is not None:
-                    g_emb = gallery_centroids[name]
+                g_dict = gallery_centroids[idx] if (isinstance(gallery_centroids, list) and idx < len(gallery_centroids)) else (gallery_centroids if isinstance(gallery_centroids, dict) else None)
+                if g_dict and name in g_dict and g_dict[name] is not None:
+                    g_emb = g_dict[name].to(adv_emb.device)
+                    if g_emb.dim() == 1:
+                        g_emb = g_emb.unsqueeze(0)
                     sim_g_eot = F.cosine_similarity(g_emb, adv_emb).mean()
                     sim_g_clean = F.cosine_similarity(g_emb, clean_emb).mean()
                     sim_g = 0.60 * sim_g_eot + 0.40 * sim_g_clean
-                    hinge_g = 1.8 * F.relu(sim_g_eot - 0.33) + 1.6 * F.relu(sim_g_clean - 0.33)
+                    hinge_g = (
+                        1.8 * F.relu(sim_g_eot - 0.33)
+                        + 1.6 * F.relu(sim_g_clean - 0.33)
+                        + 2.2 * F.relu(sim_g_eot - 0.45)
+                        + 2.0 * F.relu(sim_g_clean - 0.45)
+                    )
                     sim = 0.35 * sim + 0.65 * sim_g + hinge_g
                     val_s = float((0.55 * sim_g_eot + 0.45 * sim_g_clean).detach().item())
                 else:
@@ -716,8 +826,9 @@ def ensemble_hybrid_patch_attack(
 
                 # Impostor-Anchor Repulsion (Bod 2): aktívne ťahá adv embedding do cudzieho klastra (512-D hypersféra),
                 # čím odstraňuje stagnáciu gradientu v okolí rovníka (ArcFace / AdaFace hlboko pod prah).
-                if impostor_centroids and name in impostor_centroids and impostor_centroids[name] is not None and impostor_weight > 0.0:
-                    imp_emb = impostor_centroids[name]
+                imp_dict = impostor_centroids[idx] if (isinstance(impostor_centroids, list) and idx < len(impostor_centroids)) else (impostor_centroids if isinstance(impostor_centroids, dict) else None)
+                if imp_dict and name in imp_dict and imp_dict[name] is not None and impostor_weight > 0.0:
+                    imp_emb = imp_dict[name].to(adv_emb.device)
                     if imp_emb.dim() == 1:
                         imp_emb = imp_emb.unsqueeze(0)
                     sim_imp_eot = F.cosine_similarity(imp_emb, adv_emb).mean()
@@ -742,7 +853,7 @@ def ensemble_hybrid_patch_attack(
         active_priors = arch_priors if arch_priors is not None else DEFAULT_ARCH_PRIORS
 
         if use_ga:
-            model_grads = []
+            flat_items = []
             cur_sims = []
             for name, m in models.items():
                 m_loss, m_sim = _model_loss(name, m)
@@ -752,18 +863,26 @@ def ensemble_hybrid_patch_attack(
                 del m_loss
                 flat = _flat_grads(g, smooth=True, norm_per_tensor=False)
                 rms = flat.pow(2).mean().sqrt().clamp_min(1e-8)
-                hardness_w = (max(0.10, m_sim) ** 2.2) * (2.5 if m_sim > 0.38 else 0.5)
+                flat_items.append((name, m_sim, flat / rms))
+            max_sim = max(cur_sims) if cur_sims else 0.0
+            model_grads = []
+            for name, m_sim, flat_unit in flat_items:
+                hardness_w = (
+                    (max(0.12, m_sim) ** 2.4)
+                    * (3.0 if m_sim > 0.42 else 0.8)
+                    * (2.2 if (m_sim >= max_sim - 0.065 or m_sim > 0.45) else 1.0)
+                )
                 arch_w = active_priors.get(name, 1.0)
-                model_grads.append((flat / rms) * (hardness_w * arch_w))
-            if cur_sims:
-                over_50 = sum(max(0.0, s - 0.46) * 10.0 for s in cur_sims)
-                pad_pen = max(0.0, 0.54 - float(pad_score.detach().item())) * 6.0 if pad_score is not None else 0.0
-                sc = over_50 + pad_pen + (sum(cur_sims) / len(cur_sims))
+                model_grads.append(flat_unit * (hardness_w * arch_w))
+            if cur_sims and it >= int(num_iter * 0.45):
+                over_44 = sum(max(0.0, s - 0.44) * 18.0 for s in cur_sims) + 28.0 * max(0.0, max_sim - 0.45)
+                pad_pen = max(0.0, 0.80 - float(pad_score.detach().item())) * 10.0 if pad_score is not None else 0.0
+                sc = over_44 + pad_pen + 0.6 * max_sim + 0.4 * (sum(cur_sims) / len(cur_sims))
                 if sc < best_score:
                     best_score = sc
                     best_params = {k: v.detach().clone() for k, v in params.items()}
-                stop_thr = 0.12 if input_diversity else 0.30
-                if it >= 55 and all(s < stop_thr for s in cur_sims) and (pad_score is None or pad_score >= 0.50):
+                stop_thr = 0.16 if input_diversity else 0.30
+                if it >= 65 and all(s < stop_thr for s in cur_sims) and (pad_score is None or pad_score >= 0.80):
                     opt.zero_grad(set_to_none=True)
                     break
             direction = torch.stack(model_grads).sum(0)
@@ -772,32 +891,46 @@ def ensemble_hybrid_patch_attack(
 
             aux = reg_total if pad_term is None else reg_total + pad_term
             g_aux = _flat_grads(torch.autograd.grad(aux, param_list, allow_unused=True), smooth=False, norm_per_tensor=False)
-            del aux, reg_total, pad_term, step_batches, patches
+            del aux, reg_total, pad_term, step_batches, patches, flat_items
             g_aux_rms = g_aux.pow(2).mean().sqrt().clamp_min(1e-8)
-            aux_weight = 0.16 if (pad_score is not None and pad_score < 0.52) else 0.05
+            aux_weight = 0.18 if (pad_score is not None and pad_score < 0.80) else 0.025
             direction = direction + aux_weight * (g_aux / g_aux_rms)
+
+            use_sign_step = (update_rule == "sign") or (update_rule == "sign_adam" and it < adam_start_it)
+            if update_rule == "sign_adam" and it == adam_start_it:
+                opt.state.clear()
+                if mom_flat is not None:
+                    mom_flat.zero_()
 
             if mom_flat is not None:
                 d_norm = direction / direction.pow(2).mean().sqrt().clamp_min(1e-8)
-                if update_rule == "sign":
+                if use_sign_step:
                     mom_flat = momentum * mom_flat + d_norm
-                else:
+                    direction = mom_flat
+                elif update_rule != "sign_adam":
                     mom_flat = 0.55 * mom_flat + 0.45 * d_norm
-                direction = mom_flat
+                    direction = mom_flat
 
             offset = 0
             for p in param_list:
                 p.grad = direction[offset:offset + p.numel()].view_as(p).clone()
                 offset += p.numel()
 
-            if update_rule == "sign":
-                cos_decay = 0.5 * (1.0 + math.cos(math.pi * it / max(1, num_iter)))
+            if use_sign_step:
+                phase_len = max(1, adam_start_it if update_rule == "sign_adam" else num_iter)
+                cos_decay = 0.5 * (1.0 + math.cos(math.pi * it / phase_len))
                 step_sz = lr * (0.35 + 0.65 * cos_decay)
                 with torch.no_grad():
                     for p in param_list:
                         p.add_(-step_sz * p.grad.sign())
                 opt.zero_grad(set_to_none=True)
             else:
+                if update_rule == "sign_adam":
+                    fine_len = max(1, num_iter - adam_start_it)
+                    fine_prog = min(1.0, float(it - adam_start_it) / float(fine_len))
+                    fine_lr = lr * (0.65 - 0.50 * fine_prog)
+                    for pg in opt.param_groups:
+                        pg["lr"] = fine_lr
                 opt.step()
         else:
             # Sekvenčná akumulácia gradientov po jednom modeli: vo VRAM žije vždy len 1 CNN graf
@@ -822,7 +955,7 @@ def ensemble_hybrid_patch_attack(
                 del m_loss
             del step_batches, patches
 
-            if cur_sims:
+            if cur_sims and it >= int(num_iter * 0.45):
                 over_50 = sum(max(0.0, s - 0.45) * 16.0 for s in cur_sims)
                 pad_pen = max(0.0, 0.60 - float(pad_score.detach().item())) * 8.0 if pad_score is not None else 0.0
                 sc = over_50 + pad_pen + (sum(cur_sims) / len(cur_sims))
@@ -893,7 +1026,7 @@ def ensemble_hybrid_patch_attack(
     mm_per_px = float(mm_per_px)
 
     final_specs = {}
-    for key in ("strip", "left_dot", "right_dot", "chin_dot"):
+    for key in ("strip", "left_dot", "right_dot", "chin_dot", "glabella_dot"):
         box = boxes.get(key)
         if box is not None:
             final_specs[key] = (box, _tex_size_for(key))

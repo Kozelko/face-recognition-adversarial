@@ -26,16 +26,19 @@ from attacks.constellation_patch import extract_landmarks, get_surface_geometry_
 CANONICAL_NOSE_TRIANGLES = [
     (3, 51, 195), (3, 51, 236), (3, 195, 197), (3, 196, 197), (3, 196, 236),
     (4, 5, 51), (4, 5, 281), (4, 45, 51), (4, 275, 281), (5, 51, 195), (5, 195, 281),
+    (6, 197, 196), (6, 197, 419), (196, 122, 174), (419, 351, 399),
     (45, 51, 134), (45, 134, 220), (47, 114, 217), (47, 126, 217),
-    (48, 49, 64), (48, 49, 131), (48, 115, 131), (49, 64, 102), (49, 131, 209),
+    (48, 49, 64), (48, 49, 131), (48, 115, 131), (48, 64, 240), (48, 131, 126),
+    (49, 64, 102), (49, 131, 209), (102, 48, 115),
     (51, 134, 236), (114, 174, 217), (115, 131, 220), (126, 209, 217),
-    (131, 134, 198), (131, 134, 220), (131, 198, 209), (134, 198, 236),
+    (131, 134, 198), (131, 134, 220), (131, 198, 209), (131, 126, 209), (209, 126, 217), (134, 198, 236),
     (174, 196, 236), (174, 217, 236), (195, 197, 248), (195, 248, 281),
     (197, 248, 419), (198, 209, 217), (198, 217, 236), (248, 281, 456), (248, 419, 456),
     (275, 281, 363), (275, 363, 440), (277, 343, 437), (277, 355, 437),
-    (278, 279, 294), (278, 279, 360), (278, 344, 360), (279, 294, 331), (279, 360, 429),
+    (278, 279, 294), (278, 279, 360), (278, 344, 360), (278, 294, 460), (278, 360, 355),
+    (279, 294, 331), (279, 360, 429), (331, 278, 344),
     (281, 363, 456), (343, 399, 437), (344, 360, 440), (355, 429, 437),
-    (360, 363, 420), (360, 363, 440), (360, 420, 429), (363, 420, 456),
+    (360, 363, 420), (360, 363, 440), (360, 420, 429), (360, 355, 429), (429, 355, 437), (363, 420, 456),
     (399, 419, 456), (399, 437, 456), (420, 429, 437), (420, 437, 456),
 ]
 
@@ -73,17 +76,21 @@ def rasterize_barycentric_nasal_strip_mesh(
     sa = math.sin(strip_angle)
     half_w = max(2.0, eff_w * 0.5)
 
+    z_center = float(pts_3d[195][2]) if len(pts_3d) > 195 else 0.0
+
     def _vert_uv(pt):
-        px, py, _ = pt
+        px, py, pz = pt
         dx = float(px) - cx
         dy = float(py) - cy
+        dz = float(pz) - z_center
         xr = dx * ca + dy * sa
         yr = -dx * sa + dy * ca
-        u = xr / half_w
+        arc_x = math.copysign(math.hypot(xr, max(0.0, dz) * 0.65), xr)
+        u = arc_x / (half_w * 1.18)
         u_c = max(-1.0, min(1.0, u))
         u_abs = abs(u_c)
-        h_loc = eff_hc * 0.5 + (eff_hw * 0.5 - eff_hc * 0.5) * (u_abs ** 1.75)
-        arch_drop = arch_px * (u_abs ** 1.85)
+        h_loc = eff_hc * 0.5 + (eff_hw * 0.5 - eff_hc * 0.5) * (u_abs ** 1.55)
+        arch_drop = arch_px * (u_abs ** 1.55)
         v = (yr - arch_drop) / max(1.0, h_loc)
         return u, v
 
@@ -222,13 +229,18 @@ def create_nasal_strip_mask(
     feather: float = 0.70,
     arch_factor: float = 1.0,
     arch_drop_px: float = 0.0,
+    arch_drop_l: float | None = None,
+    arch_drop_r: float | None = None,
+    cos_wall_l: float = 0.62,
+    cos_wall_r: float = 0.62,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Vytvorí presnú 3D masku, reliéf vzpruh, valcové tieňovanie a kontaktný tieň pre Breathe Right pásku.
     Vráti: (mask, surface_relief, drop_shadow, specular_sheen)
 
-    arch_drop_px = o koľko pixelov klesne stredová os pásky na jej koncoch (páska obopína
-    nos, konce zídu po stenách nosa ku krídlom). arch_factor je 0..1 váha (1 = plne na nose).
+    arch_drop_px / arch_drop_l / arch_drop_r = o koľko pixelov klesne stredová os pásky na jej koncoch
+    (páska obopína nos, konce zídu po stenách nosa ku krídlom). cos_wall_l/r zachytáva perspektívne skrátenie
+    bočných stien nosa v 3D priestore.
     """
     cy, cx = center
     y = torch.arange(img_size, dtype=torch.float32).view(-1, 1) - cy
@@ -237,12 +249,19 @@ def create_nasal_strip_mask(
     cos_a = math.cos(angle_rad)
     sin_a = math.sin(angle_rad)
 
-    # 2D rotácia podľa náklonu hlavy (roll)
+    # 2D rotácia podľa náklonu nosa
     xr = x * cos_a + y * sin_a
     yr_raw = -x * sin_a + y * cos_a
 
     half_w = max(5.0, width * 0.5)
-    if abs(yaw) > 0.04:
+    cw_l = float(np.clip(cos_wall_l, 0.28, 0.96))
+    cw_r = float(np.clip(cos_wall_r, 0.28, 0.96))
+    has_wall_geom = (abs(cw_l - 0.62) > 1e-3) or (abs(cw_r - 0.62) > 1e-3)
+    if has_wall_geom:
+        half_w_left = half_w * float(np.clip(cw_l / 0.62, 0.52, 1.18))
+        half_w_right = half_w * float(np.clip(cw_r / 0.62, 0.52, 1.18))
+        half_w_local = torch.where(xr >= 0, half_w_right, half_w_left)
+    elif abs(yaw) > 0.04:
         scale_diff = float(np.clip(0.18 * math.sin(yaw), -0.22, 0.22))
         half_w_left = half_w * (1.0 - scale_diff)
         half_w_right = half_w * (1.0 + scale_diff)
@@ -254,35 +273,38 @@ def create_nasal_strip_mask(
     hc_half = max(1.5, 0.5 * height_center)
     hw_half = max(1.8, 0.5 * height_wings)
 
-    # 3D elastické klenutie tuhej pružinovej pásky Breathe Right (kalibrované sub-pixelovo
-    # podľa reálnej fotky osoby s Breathe Right páskou + webkamerových záberov):
-    # Ploché sedlo cez chrbát nosa -> plynulé ovinutie po 65° bočných stenách -> vyrovnanie v ryhe krídel.
+    # 3D elastické klenutie tuhej pružinovej pásky Breathe Right:
+    # Asymetrický anatomický oblúk sedla nosa (kopíruje chrbát nosa ∩ presne dole po alárnych krídlach).
     u_w = torch.clamp(torch.abs(xr) / half_w_local, 0.0, 1.0)
-    arch_drop = max(0.0, float(arch_factor)) * max(0.0, float(arch_drop_px))
-    u_t = torch.clamp(u_w / 0.94, 0.0, 1.0)
-    arch_profile = torch.clamp(3.0 * (u_t ** 2) - 2.0 * (u_t ** 3), 0.0, 1.0) ** 1.85
-    yr_arch = yr_raw - arch_drop * arch_profile
+    dl = max(0.0, float(arch_drop_px if arch_drop_l is None else arch_drop_l))
+    dr = max(0.0, float(arch_drop_px if arch_drop_r is None else arch_drop_r))
+    arch_drop_side = torch.where(xr < 0, dl, dr)
+    arch_local = max(0.0, float(arch_factor)) * arch_drop_side * torch.clamp(u_w ** 1.55, 0.0, 1.0)
+    yr_arch = yr_raw - arch_local
 
-    # Perspektívne skrátené tupo-zaoblené konce krídeliek (r_cap = 0.18 * half_w) + jemné rozšírenie na krídlach
-    r_cap = half_w_local * 0.18
+    # Perspektívne skrátené tupo-zaoblené konce krídeliek + perspektívne zúženie výšky na strmých stenách
+    r_cap = half_w_local * 0.22
     x_dome = torch.clamp(half_w_local - r_cap, min=1.0)
 
     u_waist = torch.clamp(torch.abs(xr) / x_dome, 0.0, 1.0)
-    s_waist = u_waist ** 1.75
-    h_local = hc_half + (hw_half - hc_half) * s_waist
+    s_waist = u_waist ** 1.35
+    cos_wall_local = torch.where(xr < 0, cw_l, cw_r)
+    taper = 1.0 - 0.24 * (u_w ** 2.2) * (1.0 - cos_wall_local)
+    h_local = (hc_half + (hw_half - hc_half) * s_waist) * taper
 
     dist_waist = torch.abs(yr_arch) - h_local
     dx = torch.clamp(torch.abs(xr) - x_dome, min=0.0)
     dist_dome = torch.sqrt((dx * (h_local / torch.clamp(r_cap, min=0.8))) ** 2 + yr_arch ** 2) - h_local
 
     in_strip_dist = torch.where(torch.abs(xr) <= x_dome, dist_waist, dist_dome)
-    eff_feather = max(0.48, float(feather))
+    eff_feather = max(0.32, float(feather))
     mask = torch.clamp(0.5 - in_strip_dist / eff_feather, 0.0, 1.0).view(1, 1, img_size, img_size)
 
-    # Jemný okrajový útlm matného materiálu voči podpovrchovému rozptylu kože (smerový tieň nosa sa berie priamo z fotky!)
-    shading_lateral = torch.clamp(1.0 - 0.16 * (u_w ** 2), 0.80, 1.02)
+    # Prirodzené 3D tieňovanie bočných stien podľa sklonu povrchu nosa (cw_l / cw_r)
+    lateral_attenuation = (0.14 + 0.14 * (1.0 - cos_wall_local))
+    shading_lateral = torch.clamp(1.0 - lateral_attenuation * (u_w ** 1.85), 0.74, 1.02)
     if yaw != 0.0:
-        shading_lateral = shading_lateral * (1.0 + 0.10 * math.sin(yaw) * torch.clamp(xr / half_w_local, -1.0, 1.0))
+        shading_lateral = shading_lateral * (1.0 + 0.08 * math.sin(yaw) * torch.clamp(xr / half_w_local, -1.0, 1.0))
     shading = shading_lateral.view(1, 1, img_size, img_size)
 
     rail_offset = max(0.9 * S, hc_half * 0.44)
@@ -313,7 +335,7 @@ def apply_nasal_strip_blending(
     surface_relief: torch.Tensor,
     drop_shadow: torch.Tensor | None = None,
     specular_sheen: torch.Tensor | None = None,
-    alpha_opacity: float = 0.94,
+    alpha_opacity: float = 0.99,
 ) -> torch.Tensor:
     """
     Fotorealistické zlúčenie Breathe Right pásky s tvárou:
@@ -347,7 +369,7 @@ def apply_nasal_strip_eot(
     surface_relief: torch.Tensor,
     drop_shadow: torch.Tensor | None = None,
     specular_sheen: torch.Tensor | None = None,
-    alpha_opacity: float = 0.94,
+    alpha_opacity: float = 0.99,
     max_angle_deg: float = 3.5,
     max_trans: float = 0.015,
     color_jitter: float = 0.04,
@@ -534,10 +556,26 @@ def compute_nasal_strip_placement(
     has_bridge = pts is not None and len(pts) > 197
 
     ipd_scale = max(0.35, float(eye_dist) / 43.2)
-    min_w = 22.0 * ipd_scale
-    max_w = 27.6 * ipd_scale
+    # Fyzikálne kalibrované kompaktné rozmery pásky Breathe Right premietnuté na 3D nos tváre:
+    min_w = 19.0 * ipd_scale
+    max_w = 24.5 * ipd_scale
+    w_scale_eff = float(np.clip(float(width_scale), 0.90, 1.05))
+
+    # Anatomické sedlo pásky – posadené nižšie nad chrbát/supratip (0.45*195 + 0.10*197 + 0.45*5),
+    # aby krídelká sedeli v bezpečnej alárnej zóne nosa bez presahu do líc:
+    if has_bridge:
+        p197 = pts[197] if len(pts) > 197 else pts[195]
+        cx = float(0.45 * pts[195][0] + 0.10 * p197[0] + 0.45 * pts[5][0])
+        cy = float(0.45 * pts[195][1] + 0.10 * p197[1] + 0.45 * pts[5][1])
+    else:
+        cx = (lx + rx) * 0.5
+        cy = (ly + ry) * 0.5 + (ny - (ly + ry) * 0.5) * 0.55
+
+    cx = float(np.clip(cx + float(offset_x), 4.0 * ipd_scale, 112.0 * ipd_scale - 4.0 * ipd_scale)) if ipd_scale > 1.25 else float(np.clip(cx + float(offset_x), 10.0, 102.0))
+    cy = float(np.clip(cy + float(offset_y), 4.0 * ipd_scale, 112.0 * ipd_scale - 4.0 * ipd_scale)) if ipd_scale > 1.25 else float(np.clip(cy + float(offset_y), 10.0, 102.0))
 
     alar_mid_x = alar_mid_y = None
+    dx_alar_l = dx_alar_r = None
     if has_alar:
         # Spojnica nosových krídel = skutočná priečna os nosa (vpravo od ľavého krídla)
         alar_l = pts[48]
@@ -546,48 +584,61 @@ def compute_nasal_strip_placement(
         ay = float(alar_r[1] - alar_l[1])
         if ax < 0.0:
             ax, ay = -ax, -ay
-        nose_w = math.hypot(ax, ay)
         nose_angle = math.atan2(ay, ax)
+        ca_n = math.cos(nose_angle)
+        sa_n = math.sin(nose_angle)
         alar_mid_x = float(alar_l[0] + alar_r[0]) * 0.5
         alar_mid_y = float(alar_l[1] + alar_r[1]) * 0.5
-        # Sub-pixelová kalibrácia podľa oficiálnej referenčnej fotky Breathe Right,
-        # plne proporcionálna k rozostupu očí (ipd_scale) a šírke nosa ľubovoľnej osoby:
-        alar_w = max(nose_w * 1.04, eye_dist * 0.56)
-        base_w = max(min_w, min(max_w, alar_w)) * float(width_scale)
+        dx_alar_l = max(3.0 * ipd_scale, abs((cx - float(alar_l[0])) * ca_n + (cy - float(alar_l[1])) * sa_n))
+        dx_alar_r = max(3.0 * ipd_scale, abs((float(alar_r[0]) - cx) * ca_n + (float(alar_r[1]) - cy) * sa_n))
+        alar_span = dx_alar_l + dx_alar_r
+        # Presne proporcionálne k nosu: páska nikdy nepresahuje vonkajší okraj nosových krídel
+        base_w = alar_span * min(1.00, w_scale_eff)
     else:
         nose_angle = None
-        base_w = max(min_w, min(max_w, eye_dist * 0.56)) * float(width_scale)
+        base_w = max(min_w, min(max_w, eye_dist * 0.54)) * w_scale_eff
 
-    # Štíhly pružinový pás v strede chrbta nosa (~5.10 px) s jemne rozšírenými oblými krídelkami (~6.20 px)
-    base_hc = base_w * (5.10 / 25.48)
-    base_hw = base_w * (6.20 / 25.48)
-
-    # Anatomické sedlo pásky tesne nad rozšírením nosových dierok (0.35 * pts[195] + 0.65 * pts[5])
-    if has_bridge:
-        cx = float(0.35 * pts[195][0] + 0.65 * pts[5][0])
-        cy = float(0.35 * pts[195][1] + 0.65 * pts[5][1])
-    else:
-        cx = (lx + rx) * 0.5
-        cy = (ly + ry) * 0.5 + (ny - (ly + ry) * 0.5) * 0.64
-
-    cx = float(np.clip(cx + float(offset_x), 4.0 * ipd_scale, 112.0 * ipd_scale - 4.0 * ipd_scale)) if ipd_scale > 1.25 else float(np.clip(cx + float(offset_x), 10.0, 102.0))
-    cy = float(np.clip(cy + float(offset_y), 4.0 * ipd_scale, 112.0 * ipd_scale - 4.0 * ipd_scale)) if ipd_scale > 1.25 else float(np.clip(cy + float(offset_y), 10.0, 102.0))
-
-    # Fyzikálny pokles pružinového pásu cez sedlo nosa ku ryhe krídel (proporcionálne pre akýkoľvek nos a zoom)
-    if has_alar:
-        drop = -(alar_mid_x - cx) * math.sin(nose_angle) + (alar_mid_y - cy) * math.cos(nose_angle)
-    else:
-        drop = 0.42 * (ny - (ly + ry) * 0.5)
-    arch_px = float(np.clip(drop - 0.85 * ipd_scale - 0.5 * base_hw, 3.20 * ipd_scale, 4.15 * ipd_scale))
+    # Anatomický pomer výšky pásky Breathe Right:
+    base_hc = base_w * 0.34
+    base_hw = base_w * 0.43
 
     eff_w, eff_hc, eff_hw, strip_angle, eff_yaw, arch_f = compute_strip_3d_adaptation(
         pts, cx, cy, base_w, base_hc, base_hw, roll, yaw, nose_angle=nose_angle
     )
 
+    # Bočné steny ukotvené na 2D alárnu vzdialenosť (0.97 * dx_alar_l/r -> 0 px presah mimo nosa)
+    ca_s = math.cos(strip_angle)
+    sa_s = math.sin(strip_angle)
+    if has_alar and dx_alar_l is not None and dx_alar_r is not None and pts is not None and len(pts) > 360:
+        half_base_w = max(0.5 * float(base_w), 1e-3)
+        cos_wall_l = float(np.clip(0.62 * 0.97 * dx_alar_l / half_base_w, 0.36, 0.72))
+        cos_wall_r = float(np.clip(0.62 * 0.97 * dx_alar_r / half_base_w, 0.36, 0.72))
+
+        w_l_x = 0.65 * float(pts[48][0]) + 0.35 * float(pts[131][0])
+        w_l_y = 0.65 * float(pts[48][1]) + 0.35 * float(pts[131][1])
+        w_r_x = 0.65 * float(pts[278][0]) + 0.35 * float(pts[360][0])
+        w_r_y = 0.65 * float(pts[278][1]) + 0.35 * float(pts[360][1])
+
+        drop_l = -(w_l_x - cx) * sa_s + (w_l_y - cy) * ca_s
+        drop_r = -(w_r_x - cx) * sa_s + (w_r_y - cy) * ca_s
+        arch_drop_l = float(np.clip(drop_l - 0.10 * base_hw, 2.8 * ipd_scale, 6.4 * ipd_scale))
+        arch_drop_r = float(np.clip(drop_r - 0.10 * base_hw, 2.8 * ipd_scale, 6.4 * ipd_scale))
+        arch_px = 0.5 * (arch_drop_l + arch_drop_r)
+    else:
+        cos_wall_l = 0.62
+        cos_wall_r = 0.62
+        arch_px = float(np.clip(0.18 * base_w, 2.8 * ipd_scale, 6.4 * ipd_scale))
+        arch_drop_l = arch_px
+        arch_drop_r = arch_px
+
     return {
         "cx": cx,
         "cy": cy,
         "arch_px": arch_px,
+        "arch_drop_l": arch_drop_l,
+        "arch_drop_r": arch_drop_r,
+        "cos_wall_l": cos_wall_l,
+        "cos_wall_r": cos_wall_r,
         "base_w": base_w,
         "base_hc": base_hc,
         "base_hw": base_hw,
@@ -659,9 +710,13 @@ def nasal_strip_attack(
         height_wings=eff_hw,
         angle_rad=strip_angle,
         yaw=eff_yaw,
-        feather=0.70,
+        feather=0.55,
         arch_factor=arch_f,
         arch_drop_px=arch_px,
+        arch_drop_l=place.get("arch_drop_l"),
+        arch_drop_r=place.get("arch_drop_r"),
+        cos_wall_l=place.get("cos_wall_l", 0.78),
+        cos_wall_r=place.get("cos_wall_r", 0.78),
     )
     mask = mask.to(device)
     surface_relief = surface_relief.to(device)

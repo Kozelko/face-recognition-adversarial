@@ -3,8 +3,10 @@ Implementácia hybridného fyzického útoku (Breathe Right páska na nos + nál
 Umožňuje optimalizáciu textúry a export tlačového hárku v mierke 1:1.
 """
 
+import json
 import math
 import os
+from pathlib import Path
 import ctypes
 try:
     ctypes.CDLL('/home/kozel/miniconda/envs/cnn-benchmark/lib/libpng16.so.16', mode=ctypes.RTLD_GLOBAL)
@@ -25,10 +27,10 @@ from attacks.nasal_strip_patch import create_nasal_strip_mask, compute_nasal_str
 # šírka na tvári len ~60 % dĺžky – presne to kreslí create_nasal_strip_mask()
 # (base_hc = 13/58, base_hw = 20/58 šírky). Tlačový hárok kreslí pásku 1:1 v týchto
 # reálnych rozmeroch, takže vytlačený papierik sedí na reálnu Breathe Right.
-STRIP_LEN_MM = 58.0      # celková dĺžka pásky
-STRIP_WAIST_MM = 14.0    # výška v strede (štíhly pružinový pás)
-STRIP_WINGS_MM = 20.0    # výška na koncoch (oblé krídelká)
-DOT_DIAM_MM = 15.0       # priemer okrúhlych nálepiek
+STRIP_LEN_MM = 55.0      # celková dĺžka pásky
+STRIP_WAIST_MM = 13.5    # výška v strede (štíhly pružinový pás)
+STRIP_WINGS_MM = 18.5    # výška na koncoch (oblé krídelká)
+DOT_DIAM_MM = 12.5       # priemer okrúhlych nálepiek
 
 # --- Vysoko rozlíšené textúrové buffery (aby 300 DPI vzor nebol "kockatý") ---
 TEX_STRIP_SIZE = (96, 256)   # (H, W) textúra nosnej pásky
@@ -85,7 +87,7 @@ def _illumination_gain(image: torch.Tensor, boxes: dict | None = None) -> torch.
     b, c, h, w = img01.shape
     s = max(1.0, float(h) / 112.0)
 
-    skin_nose = _gblur_fixed(img01, sigma=1.25 * s)
+    skin_nose = _gblur_fixed(img01, sigma=2.20 * s)
     skin_cheek = _gblur_fixed(img01, sigma=2.80 * s)
 
     lum_nose = 0.299 * skin_nose[:, 0:1] + 0.587 * skin_nose[:, 1:2] + 0.114 * skin_nose[:, 2:3]
@@ -161,11 +163,11 @@ def _paper_albedo(texture: torch.Tensor) -> torch.Tensor:
       - nepotlačený biely papier má difúznu odrazivosť ~0.94.
     """
     tex01 = torch.clamp(texture * 0.5 + 0.5, 0.0, 1.0)
-    sig_ink = 1.10 if tex01.shape[-1] >= 128 else 0.65
+    sig_ink = 0.50 if tex01.shape[-1] >= 128 else 0.35
     tex_ink = _gblur_fixed(tex01, sigma=sig_ink)
     luma = 0.299 * tex_ink[:, 0:1] + 0.587 * tex_ink[:, 1:2] + 0.114 * tex_ink[:, 2:3]
-    tex_matte = torch.clamp(luma + (tex_ink - luma) * 0.72, 0.0, 1.0)
-    return 0.17 + tex_matte * (0.94 - 0.17)
+    tex_matte = torch.clamp(luma + (tex_ink - luma) * 0.92, 0.0, 1.0)
+    return 0.05 + tex_matte * (0.96 - 0.05)
 
 
 def _warp_flat_strip_to_box(
@@ -201,7 +203,12 @@ def _warp_flat_strip_to_box(
     hc_half = max(1.5, float(strip_geom["eff_hc"]) * 0.5)
     hw_half = max(1.8, float(strip_geom["eff_hw"]) * 0.5)
     ang = float(strip_geom.get("angle", 0.0))
+    arch_f = max(0.0, float(strip_geom.get("arch_factor", 1.0)))
     arch_drop = max(0.0, float(strip_geom.get("arch_drop", 0.0)))
+    dl = arch_f * max(0.0, float(strip_geom.get("arch_drop_l", arch_drop)))
+    dr = arch_f * max(0.0, float(strip_geom.get("arch_drop_r", arch_drop)))
+    cw_l = float(np.clip(strip_geom.get("cos_wall_l", 0.62), 0.28, 0.96))
+    cw_r = float(np.clip(strip_geom.get("cos_wall_r", 0.62), 0.28, 0.96))
     yaw = float(strip_geom.get("yaw", 0.0))
 
     dx = xx - cx
@@ -210,7 +217,12 @@ def _warp_flat_strip_to_box(
     xr = dx * ca + dy * sa
     yr_raw = -dx * sa + dy * ca
 
-    if abs(yaw) > 0.04:
+    has_wall_geom = (abs(cw_l - 0.62) > 1e-3) or (abs(cw_r - 0.62) > 1e-3)
+    if has_wall_geom:
+        half_w_left = half_w * float(np.clip(cw_l / 0.62, 0.52, 1.18))
+        half_w_right = half_w * float(np.clip(cw_r / 0.62, 0.52, 1.18))
+        half_w_local = torch.where(xr >= 0.0, half_w_right, half_w_left)
+    elif abs(yaw) > 0.04:
         scale_diff = float(np.clip(0.18 * math.sin(yaw), -0.22, 0.22))
         half_w_local = torch.where(
             xr >= 0.0,
@@ -223,21 +235,23 @@ def _warp_flat_strip_to_box(
     u_proj = torch.clamp(xr / torch.clamp(half_w_local, min=2.0), -1.0, 1.0)
     u_abs = torch.abs(u_proj)
 
-    # Valcové rozvinutie pozdĺž stien nosa (stred čelne ku kamere, bočné krídla sklonené ~64°)
+    # Valcové + 3D povrchové rozvinutie pozdĺž stien nosa
     theta_max = 1.12
     sin_tmax = math.sin(theta_max)
     u_flat = torch.asin(torch.clamp(u_proj * sin_tmax, -0.999, 0.999)) / theta_max
 
-    # Elastický profil pružinového pásu zhodný s create_nasal_strip_mask
-    u_t = torch.clamp(u_abs / 0.94, 0.0, 1.0)
-    arch_profile = torch.clamp(3.0 * (u_t ** 2) - 2.0 * (u_t ** 3), 0.0, 1.0) ** 1.85
-    yr_arch = yr_raw - arch_drop * arch_profile
+    # Asymetrický elastický profil zhodný 1:1 s create_nasal_strip_mask
+    arch_drop_side = torch.where(xr < 0.0, dl, dr)
+    arch_profile = torch.clamp(u_abs ** 1.55, 0.0, 1.0)
+    yr_arch = yr_raw - arch_drop_side * arch_profile
 
-    r_cap = half_w_local * 0.18
+    r_cap = half_w_local * 0.22
     x_dome = torch.clamp(half_w_local - r_cap, min=1.0)
     u_waist = torch.clamp(torch.abs(xr) / x_dome, 0.0, 1.0)
-    s_waist = u_waist ** 1.75
-    h_local = hc_half + (hw_half - hc_half) * s_waist
+    s_waist = u_waist ** 1.35
+    cos_wall_local = torch.where(xr < 0.0, cw_l, cw_r)
+    taper = 1.0 - 0.24 * (u_abs ** 2.2) * (1.0 - cos_wall_local)
+    h_local = (hc_half + (hw_half - hc_half) * s_waist) * taper
 
     waist_ratio_paper = STRIP_WAIST_MM / STRIP_WINGS_MM
     u_paper_w = torch.clamp(torch.abs(u_flat) / 0.78, 0.0, 1.0)
@@ -334,7 +348,8 @@ def _build_canvas(image, region_specs, gain_full, relief_full, blend, boxes: dic
         if key == "strip" and strip_geom is not None:
             albedo_box = _warp_flat_strip_to_box(albedo_hr, box, strip_geom, device)
         elif key in dot_geom_map:
-            albedo_box = _warp_flat_dot_to_box(albedo_hr, box, dot_geom_map[key], r_dot_eff, device)
+            r_box_eff = float((boxes or {}).get("glabella_radius_eff", r_dot_eff * 0.75)) if key == "glabella_dot" else r_dot_eff
+            albedo_box = _warp_flat_dot_to_box(albedo_hr, box, dot_geom_map[key], r_box_eff, device)
         else:
             albedo_box = F.interpolate(albedo_hr, size=(y2 - y1, x2 - x1), mode="bilinear", align_corners=False, antialias=True)
 
@@ -345,7 +360,7 @@ def _build_canvas(image, region_specs, gain_full, relief_full, blend, boxes: dic
         # Multiplikatívna fotometria matného papiera bez dvojitého stmavovania + jemný odlesk rezanej hrany
         lit_box01 = torch.clamp(albedo_box * gain_box * relief_box, 0.0, 1.0)
         lit_box = lit_box01 * 2.0 - 1.0
-        box_patch = (blend * lit_box + (1.0 - blend) * img_box).clamp(-1.0, 1.0)
+        box_patch = lit_box
         canvas[:, :, y1:y2, x1:x2] = box_patch
         comps[key] = (albedo_hr * 2.0 - 1.0).clamp(-1.0, 1.0)
     return canvas, comps
@@ -389,9 +404,13 @@ def _laplacian_pyramid_blend(
     fg_l1 = fg_g1 - fg_g2
     fg_res = fg_g2
 
-    m0 = _gblur_fixed(mask, ms0) if ms0 > 0.08 else mask
-    m1 = _gblur_fixed(mask, ms1)
-    m2 = _gblur_fixed(mask, ms2)
+    # Pre 100 % nepriehľadný fyzický papier (Canon TS3450 / športová páska): vnútro nálepky
+    # (mask >= 0.85) je 100 % nepriehľadný papier a nesmie prepúšťať kožu ani mastný lesk chrbta nosa!
+    # Laplacian blending slúži výhradne na subpixelové vyhladenie švu na rozhraní nálepky a kože.
+    solid_interior = (mask >= 0.85).to(mask.dtype)
+    m0 = torch.clamp(torch.maximum(_gblur_fixed(mask, ms0) if ms0 > 0.08 else mask, solid_interior), 0.0, 1.0)
+    m1 = torch.clamp(torch.maximum(_gblur_fixed(mask, ms1), solid_interior), 0.0, 1.0)
+    m2 = torch.clamp(torch.maximum(_gblur_fixed(mask, ms2), solid_interior), 0.0, 1.0)
 
     b0 = m0 * fg_l0 + (1.0 - m0) * bg_l0
     b1 = m1 * fg_l1 + (1.0 - m1) * bg_l1
@@ -446,8 +465,8 @@ def composite_realistic_stickers(
         img_shaded,
         canvas_rimmed,
         full_mask,
-        sigmas=(1.4 * s, 3.8 * s),
-        mask_sigmas=(0.4 * s, 1.3 * s, 3.0 * s),
+        sigmas=(1.2 * s, 3.2 * s),
+        mask_sigmas=(0.18 * s, 0.45 * s, 0.90 * s),
     )
 
     img01_ref = torch.clamp(image * 0.5 + 0.5, 0.0, 1.0)
@@ -460,14 +479,13 @@ def composite_realistic_stickers(
 
     blurred_raw = _random_gaussian_blur(raw, psf_sigma)
 
-    # Rozmazanie aplikujeme len na nálepku a jej tesný prechod do pokožky (zvyšok tváre ostane 100 % nedotknutý)
-    m_dil = F.max_pool2d(full_mask, kernel_size=3, stride=1, padding=1)
-    blur_halo = F.avg_pool2d(m_dil, kernel_size=3, stride=1, padding=1)
-    blur_weight = torch.clamp(blur_halo * 1.15, 0.0, 1.0)
+    # Optické zjemnenie hrany: jemný subpixel prechod na okraji výstrižku, vnútro 100% ostré
+    edge_band = torch.clamp(4.0 * full_mask * (1.0 - full_mask), 0.0, 1.0)
+    blur_weight = torch.clamp(edge_band * 0.22, 0.0, 0.22)
 
-    # Prirodzené senzorové zrno webkamery z pôvodnej fotky
+    # Prirodzené senzorové zrno webkamery z pôvodnej fotky (jemné 0.05x, aby nešpinilo čistý papier)
     sensor_grain = (image - (img_low * 2.0 - 1.0)).detach()
-    out = (1.0 - blur_weight) * raw + blur_weight * blurred_raw + full_mask * (0.36 * sensor_grain)
+    out = (1.0 - blur_weight) * raw + blur_weight * blurred_raw + full_mask * (0.05 * sensor_grain)
     return out.clamp(-1.0, 1.0)
 
 
@@ -559,7 +577,13 @@ def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
     uv01 = torch.stack([(xx + 1.0) * 0.5, (yy + 1.0) * 0.5, torch.ones_like(xx)], dim=-1)
     grids = []
     for _ in range(b):
-        base_corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        p_tilt = np.random.uniform(-0.05, 0.05)
+        base_corners = [
+            (0.0 - p_tilt, 0.0),
+            (1.0 + p_tilt, 0.0),
+            (1.0 - p_tilt, 1.0),
+            (0.0 + p_tilt, 1.0),
+        ]
         corners = [(cx + np.random.uniform(-0.035, 0.035), cy + np.random.uniform(-0.035, 0.035))
                    for (cx, cy) in base_corners]
         hmat = _homography_from_corners(corners, device)
@@ -572,10 +596,11 @@ def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
 
         ang = np.random.uniform(-8.0, 8.0) * math.pi / 180.0
         sc = np.random.uniform(0.92, 1.08)
+        sy = sc * np.random.uniform(0.91, 1.09)
         tx, ty = np.random.uniform(-0.03, 0.03), np.random.uniform(-0.03, 0.03)
         aff = torch.tensor([
-            [sc * math.cos(ang), -sc * math.sin(ang), tx],
-            [sc * math.sin(ang), sc * math.cos(ang), ty],
+            [sc * math.cos(ang), -sy * math.sin(ang), tx],
+            [sc * math.sin(ang), sy * math.cos(ang), ty],
             [0.0, 0.0, 1.0],
         ], dtype=torch.float32, device=device)
 
@@ -596,15 +621,15 @@ def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
 
 
 def _patch_placement_jitter(canvas_r: torch.Tensor, mask_r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Simuluje reálnu nepresnosť ručného nalepenia nálepky pred zrkadlom/kamerou (+-1.2 px, +-2 deg, +-3% škála)."""
+    """Simuluje reálnu nepresnosť ručného nalepenia a vertikálneho posunu mostíka pri náklone hlavy (+-1.2 x, +-1.6 px y, +-2.5 deg)."""
     b, _, h, w = canvas_r.shape
     device = canvas_r.device
     thetas = []
     for _ in range(b):
-        ang = np.random.uniform(-2.0, 2.0) * math.pi / 180.0
-        sc = np.random.uniform(0.97, 1.03)
+        ang = np.random.uniform(-2.5, 2.5) * math.pi / 180.0
+        sc = np.random.uniform(0.96, 1.04)
         tx = np.random.uniform(-1.2, 1.2) / (w * 0.5)
-        ty = np.random.uniform(-1.2, 1.2) / (h * 0.5)
+        ty = np.random.uniform(-1.6, 1.6) / (h * 0.5)
         thetas.append([
             [sc * math.cos(ang), -sc * math.sin(ang), tx],
             [sc * math.sin(ang), sc * math.cos(ang), ty],
@@ -616,13 +641,62 @@ def _patch_placement_jitter(canvas_r: torch.Tensor, mask_r: torch.Tensor) -> tup
     return c_j, torch.clamp(m_j, 0.0, 1.0)
 
 
+_PRINTER_CALIB_CACHE: dict | None = None
+_PRINTER_CALIB_PATH = Path(__file__).resolve().parent.parent / "results" / "printer_camera_calibration.json"
+
+
+def reload_printer_calibration() -> dict | None:
+    """Vymaže cache kalibrácie tlačiarne a načíta aktuálny JSON z disku."""
+    global _PRINTER_CALIB_CACHE
+    _PRINTER_CALIB_CACHE = None
+    return _load_printer_calibration()
+
+
+def _load_printer_calibration() -> dict | None:
+    """Načíta zmeraný `printer_only` model tlačiarne (bez kamery a svetla miestnosti)."""
+    global _PRINTER_CALIB_CACHE
+    if _PRINTER_CALIB_CACHE is not None:
+        return _PRINTER_CALIB_CACHE or None
+    if not _PRINTER_CALIB_PATH.exists():
+        _PRINTER_CALIB_CACHE = {}
+        return None
+    try:
+        data = json.loads(_PRINTER_CALIB_PATH.read_text(encoding="utf-8"))
+        po = data.get("printer_only")
+        if isinstance(po, dict) and "affine_matrix_3x3" in po and "affine_bias" in po:
+            _PRINTER_CALIB_CACHE = po
+            return po
+    except Exception:
+        pass
+    _PRINTER_CALIB_CACHE = {}
+    return None
+
+
+def printer_inkjet_forward(canvas: torch.Tensor) -> torch.Tensor:
+    """
+    Aplikuje fyzikálny gamut atramentu na matnom A4 papieri (Canon TS3450 `printer_only`)
+    IBA na vytlačené nálepky v EoT, bez prispôsobenia konkrétnej webkamere/osvetleniu.
+    """
+    po = _load_printer_calibration()
+    if po is None:
+        return canvas
+    b, _, _, _ = canvas.shape
+    device, dtype = canvas.device, canvas.dtype
+    mat = torch.tensor(po["affine_matrix_3x3"], device=device, dtype=dtype)  # (3, 3)
+    bias = torch.tensor(po["affine_bias"], device=device, dtype=dtype).view(1, 3, 1, 1)
+    # Transformácia (B,3,H,W) -> (B,3,H,W) v [-1, 1]
+    mapped = torch.einsum("ij,bjhw->bihw", mat, canvas) + bias
+    mapped = torch.clamp(mapped, -1.0, 1.0)
+    # Náhodná sila [0.35, 0.90]: pokrýva rôzne intenzity osvetlenia bez fixácie na jednu kameru
+    alpha = 0.35 + torch.rand(b, 1, 1, 1, device=device, dtype=dtype) * 0.55
+    return torch.clamp((1.0 - alpha) * canvas + alpha * mapped, -1.0, 1.0)
+
+
 def _camera_pipeline(x: torch.Tensor) -> torch.Tensor:
     """
-    Fyzikálna degradácia snímania (print -> kamera), ale PROBABILISTICKÁ a mierna:
-    každá degradácia sa aplikuje len na časť vzoriek, aby sa útok optimalizoval
-    súčasne na čistý digitálny prípad AJ na zašumený print. Príliš agresívny
-    vždy-zapnutý blur/JPEG inak vyruší adversariálnu perturbáciu (overené:
-    EoT off -> sim 0.58, EoT on s tvrdou pipeline -> 0.78).
+    Všeobecná kamerová a kompresná degradácia (nezávislá od konkrétnej webkamery):
+      - mierny posun jasu, kontrastu, sýtosti a vyváženia bielej,
+      - Gaussovské rozmazanie, senzorový šum a JPEG kompresia.
     """
     b = x.shape[0]
     device = x.device
@@ -630,27 +704,26 @@ def _camera_pipeline(x: torch.Tensor) -> torch.Tensor:
     def gate(prob: float) -> torch.Tensor:
         return (torch.rand(b, 1, 1, 1, device=device) < prob).to(x.dtype)
 
-    # Jemná medzisnímková variácia gamutu kamery (základný matný papier Canon TS3450 sa už
-    # modeluje priamo na nálepke v _paper_albedo, takže tu neduplikujeme silnú desaturáciu tváre)
+    # Všeobecná variácia sýtosti a kontrastu naprieč rôznymi kamerami
     luma = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
-    chroma_scale = 0.90 + torch.rand(b, 1, 1, 1, device=device) * 0.12
-    x_desat = luma + (x - luma) * chroma_scale
-    black_floor = -0.92 + (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.05
-    white_ceil = 0.92 + (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.05
-    x_inkjet = black_floor + (torch.clamp(x_desat, -1.0, 1.0) + 1.0) * 0.5 * (white_ceil - black_floor)
-    x = x * (1.0 - gate(0.50)) + x_inkjet * gate(0.50)
+    chroma_scale = 0.78 + torch.rand(b, 1, 1, 1, device=device) * 0.27
+    x_sat = torch.clamp(luma + (x - luma) * chroma_scale, -1.0, 1.0)
+    g_sat = gate(0.45)
+    x = x * (1.0 - g_sat) + x_sat * g_sat
 
     # Rozmazanie (sigma 0..1, len 60 % vzoriek)
     sigma = torch.rand(b, device=device) * 1.0
     x_blur = _random_gaussian_blur(x, sigma)
-    x = x * (1.0 - gate(0.6)) + x_blur * gate(0.6)
+    g_blur = gate(0.6)
+    x = x * (1.0 - g_blur) + x_blur * g_blur
 
     # Jas/kontrast (mierne)
     brightness = (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.08
     contrast = 1.0 + (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.10
     mean = x.mean(dim=(1, 2, 3), keepdim=True)
     x_bc = torch.clamp((x - mean) * contrast + mean + brightness, -1.0, 1.0)
-    x = x * (1.0 - gate(0.5)) + x_bc * gate(0.5)
+    g_bc = gate(0.5)
+    x = x * (1.0 - g_bc) + x_bc * g_bc
 
     # Teplota farieb / white balance
     wb = 1.0 + (torch.rand(b, 3, 1, 1, device=device) * 2.0 - 1.0) * 0.05
@@ -663,7 +736,8 @@ def _camera_pipeline(x: torch.Tensor) -> torch.Tensor:
     # JPEG (kvalita 75-95, len 60 % vzoriek)
     quality = 75.0 + float(torch.rand(1).item()) * 20.0
     x_j = _jpeg_approx(x, quality)
-    x = x * (1.0 - gate(0.6)) + x_j * gate(0.6)
+    g_j = gate(0.6)
+    x = x * (1.0 - g_j) + x_j * g_j
     return x.clamp(-1.0, 1.0)
 
 
@@ -698,6 +772,7 @@ def get_hybrid_geometry(
     right_oy: float = 0.0,
     chin_ox: float = 0.0,
     chin_oy: float = 0.0,
+    glabella_scale: float = 0.75,
 ):
     """
     Vypočíta 3D geometriu, zaoblené masky a povrchový reliéf pre hybridný útok:
@@ -741,52 +816,41 @@ def get_hybrid_geometry(
     eff_yaw = strip_place["yaw"]
     arch_f = strip_place["arch"]
     arch_px = strip_place["arch_px"]
+    arch_drop_l = float(strip_place.get("arch_drop_l", arch_px))
+    arch_drop_r = float(strip_place.get("arch_drop_r", arch_px))
+    cos_wall_l = float(strip_place.get("cos_wall_l", 0.62))
+    cos_wall_r = float(strip_place.get("cos_wall_r", 0.62))
 
     s_img = max(1.0, float(img_size) / 112.0)
-    eff_feather = 0.50 if s_img <= 1.2 else 0.72
+    eff_feather = 0.36 if s_img <= 1.2 else 0.55
 
     scy_i, scx_i = int(round(strip_cy)), int(round(strip_cx))
-    arch_drop_eff = max(0.0, float(arch_f) * float(arch_px))
+    arch_drop_eff = max(0.0, float(arch_f) * max(arch_drop_l, arch_drop_r))
     s_pad_top = int(math.ceil(eff_hw * 0.60)) + 3
     s_pad_bot = int(math.ceil(eff_hw * 0.65 + arch_drop_eff)) + 3
-    s_pad_w = int(math.ceil(eff_w * 0.5)) + 3
+    w_scale_max = max(1.0, float(cos_wall_l) / 0.62, float(cos_wall_r) / 0.62)
+    s_pad_w = int(math.ceil(eff_w * 0.5 * w_scale_max)) + 3
     sy1, sy2 = max(0, scy_i - s_pad_top), min(img_size, scy_i + s_pad_bot)
     sx1, sx2 = max(0, scx_i - s_pad_w), min(img_size, scx_i + s_pad_w)
     strip_box = (sy1, sy2, sx1, sx2)
 
-    mesh_uv_grid = None
-    if has_mesh and pts is not None and len(pts) > 278:
-        try:
-            strip_mask, strip_relief, strip_shadow, strip_sheen, mesh_uv_grid = rasterize_barycentric_nasal_strip_mesh(
-                pts_3d=pts,
-                cx=strip_cx,
-                cy=strip_cy,
-                eff_w=eff_w,
-                eff_hc=eff_hc,
-                eff_hw=eff_hw,
-                strip_angle=strip_angle,
-                arch_px=arch_px,
-                box=strip_box,
-                img_size=img_size,
-                device=device,
-                feather=eff_feather,
-            )
-        except Exception:
-            mesh_uv_grid = None
-
-    if mesh_uv_grid is None:
-        strip_mask, strip_relief, strip_shadow, strip_sheen = create_nasal_strip_mask(
-            img_size=img_size,
-            center=(strip_cy, strip_cx),
-            width=eff_w,
-            height_center=eff_hc,
-            height_wings=eff_hw,
-            angle_rad=strip_angle,
-            yaw=eff_yaw,
-            feather=eff_feather,
-            arch_factor=arch_f,
-            arch_drop_px=arch_px,
-        )
+    # Zjednotená 3D valcová + geodetická projekcia Breathe Right pásky (1:1 zhodná silueta aj UV warp).
+    strip_mask, strip_relief, strip_shadow, strip_sheen = create_nasal_strip_mask(
+        img_size=img_size,
+        center=(strip_cy, strip_cx),
+        width=eff_w,
+        height_center=eff_hc,
+        height_wings=eff_hw,
+        angle_rad=strip_angle,
+        yaw=eff_yaw,
+        feather=eff_feather,
+        arch_factor=arch_f,
+        arch_drop_px=arch_px,
+        arch_drop_l=arch_drop_l,
+        arch_drop_r=arch_drop_r,
+        cos_wall_l=cos_wall_l,
+        cos_wall_r=cos_wall_r,
+    )
 
     strip_flat_mask, _, _, _ = create_nasal_strip_mask(
         img_size=img_size,
@@ -798,6 +862,8 @@ def get_hybrid_geometry(
         yaw=eff_yaw,
         feather=eff_feather,
         arch_factor=0.0,
+        cos_wall_l=cos_wall_l,
+        cos_wall_r=cos_wall_r,
     )
     strip_mask = strip_mask.to(device)
     strip_flat_mask = strip_flat_mask.to(device)
@@ -818,23 +884,28 @@ def get_hybrid_geometry(
             "eff_hw": float(eff_hw),
             "angle": float(strip_angle),
             "yaw": float(eff_yaw),
+            "arch_factor": float(arch_f),
             "arch_drop": float(arch_drop_eff),
+            "arch_drop_l": float(arch_drop_l),
+            "arch_drop_r": float(arch_drop_r),
+            "cos_wall_l": float(cos_wall_l),
+            "cos_wall_r": float(cos_wall_r),
             "box": strip_box,
-            "mesh_uv_grid": mesh_uv_grid,
         },
     }
 
     # Nálepky na lícach
     r_dot = max(2.0, min(14.0, float(dot_radius)))
 
-    # Ľavé líce (odmerané z reálnych fotiek s 15 mm nálepkami: medzi pts[101] a pts[205])
+    # Ľavé líce (horno-vnútorná lícna kosť: pts[101]/pts[36]/pts[205] s garanciou medzery od krídla pásky)
     if has_mesh and len(pts) > 205:
-        p_l = pts[205]
-        p_l_in = pts[101] if len(pts) > 101 else p_l
-        lcx = float(0.65 * p_l[0] + 0.35 * p_l_in[0])
-        lcy = float(0.70 * p_l[1] + 0.30 * p_l_in[1]) + 0.8
+        p101 = pts[101]
+        p36 = pts[36]
+        p205 = pts[205]
+        lcx = float(0.50 * p101[0] + 0.35 * p36[0] + 0.15 * p205[0])
+        lcy = float(0.50 * p101[1] + 0.35 * p36[1] + 0.15 * p205[1])
     else:
-        lcx = lx - (nx - lx) * 0.04
+        lcx = lx - (nx - lx) * 0.08
         lcy = ly + (mly - ly) * 0.46
 
     lcx = float(np.clip(lcx + offset_x + left_ox, 6.0, 106.0))
@@ -845,6 +916,13 @@ def get_hybrid_geometry(
         l_cos = float(np.clip(l_cos_raw, 0.87, 0.96))
     else:
         l_cos, l_tilt = 0.90, roll
+
+    hw_left_actual = float(eff_w) * 0.5 * float(np.clip(cos_wall_l / 0.62, 0.52, 1.18))
+    min_dot_gap = 2.0 * s_img
+    strip_left_edge = float(strip_cx) - hw_left_actual
+    max_lcx_allowed = strip_left_edge - r_dot * l_cos - min_dot_gap
+    if lcx > max_lcx_allowed:
+        lcx = float(np.clip(max_lcx_allowed, 6.0 * s_img, 106.0 * s_img))
 
     l_mask, l_relief, l_sh, _ = create_elliptical_patch_mask(
         img_size=img_size,
@@ -870,15 +948,16 @@ def get_hybrid_geometry(
     full_relief = torch.where(strip_mask > 0.1, strip_relief, full_relief)
     full_relief = torch.where(l_mask > 0.1, torch.clamp(l_relief, 0.90, 1.02), full_relief)
 
-    # Pravé líce (odmerané z reálnych fotiek s 15 mm nálepkami: medzi pts[330] a pts[425])
+    # Pravé líce (odmerané na lícnej kosti medzi pts[425] a pts[330] s garanciou medzery od krídla pásky)
     if "1_cheek" not in dot_pattern and "1 nálepka" not in dot_pattern:
         if has_mesh and len(pts) > 425:
-            p_r = pts[425]
-            p_r_in = pts[330] if len(pts) > 330 else p_r
-            rcx = float(0.65 * p_r[0] + 0.35 * p_r_in[0])
-            rcy = float(0.70 * p_r[1] + 0.30 * p_r_in[1]) + 0.8
+            p330 = pts[330]
+            p266 = pts[266]
+            p425 = pts[425]
+            rcx = float(0.50 * p330[0] + 0.35 * p266[0] + 0.15 * p425[0])
+            rcy = float(0.50 * p330[1] + 0.35 * p266[1] + 0.15 * p425[1])
         else:
-            rcx = rx + (rx - nx) * 0.04
+            rcx = rx + (rx - nx) * 0.08
             rcy = ry + (mry - ry) * 0.46
 
         rcx = float(np.clip(rcx + offset_x + right_ox, 6.0, 106.0))
@@ -889,6 +968,12 @@ def get_hybrid_geometry(
             r_cos = float(np.clip(r_cos_raw, 0.87, 0.96))
         else:
             r_cos, r_tilt = 0.90, roll
+
+        hw_right_actual = float(eff_w) * 0.5 * float(np.clip(cos_wall_r / 0.62, 0.52, 1.18))
+        strip_right_edge = float(strip_cx) + hw_right_actual
+        min_rcx_allowed = strip_right_edge + r_dot * r_cos + min_dot_gap
+        if rcx < min_rcx_allowed:
+            rcx = float(np.clip(min_rcx_allowed, 6.0 * s_img, 106.0 * s_img))
 
         r_mask, r_relief, r_sh, _ = create_elliptical_patch_mask(
             img_size=img_size,
@@ -911,17 +996,26 @@ def get_hybrid_geometry(
         full_mask = torch.maximum(full_mask, r_mask)
         full_relief = torch.where(r_mask > 0.1, torch.clamp(r_relief, 0.90, 1.02), full_relief)
 
-    # Brada (posunutá o -3 px vyššie do labiomentálnej ryhy, aby sa neorezávala o spodný okraj)
-    if "brada" in dot_pattern.lower() or "chin" in dot_pattern.lower() or "3 nálepk" in dot_pattern:
-        if has_mesh and len(pts) > 175:
-            p_c = pts[175]
-            ccx, ccy = float(p_c[0]), float(p_c[1]) - 3.0
+    # Brada (stred brady medzi dolnou perou a spodnou kontúrou s garanciou nepretečenia pod čeľusť)
+    if "brada" in dot_pattern.lower() or "chin" in dot_pattern.lower() or "3 nálepk" in dot_pattern or "4 nálepk" in dot_pattern.lower():
+        if has_mesh and len(pts) > 200:
+            p_lip = pts[17]
+            p_bot = pts[152] if len(pts) > 152 else pts[175]
+            p_mid = pts[199] if len(pts) > 199 else p_bot
+            ccx = float(0.50 * p_mid[0] + 0.25 * p_lip[0] + 0.25 * p_bot[0]) + offset_x + chin_ox
+            ccy = float(0.42 * p_lip[1] + 0.58 * p_bot[1]) + offset_y + chin_oy
+            y_lo = float(p_lip[1]) + r_dot + 1.2 * s_img
+            y_hi = float(p_bot[1]) - r_dot - 2.2 * s_img
+            if y_lo <= y_hi:
+                ccy = float(np.clip(ccy, y_lo, y_hi))
+            else:
+                ccy = 0.5 * (float(p_lip[1]) + float(p_bot[1])) - 1.5 * s_img
         else:
-            ccx = (mlx + mrx) * 0.5
-            ccy = max(mly, mry) + (ny - (ly + ry) * 0.5) * 0.42 - 3.0
+            ccx = (mlx + mrx) * 0.5 + offset_x + chin_ox
+            ccy = max(mly, mry) + (ny - (ly + ry) * 0.5) * 0.30 + offset_y + chin_oy
 
-        ccx = float(np.clip(ccx + offset_x + chin_ox, 6.0, 106.0))
-        ccy = float(np.clip(ccy + offset_y + chin_oy, 6.0, 103.0))
+        ccx = float(np.clip(ccx, 6.0 * s_img, 106.0 * s_img))
+        ccy = float(np.clip(ccy, 6.0 * s_img, 104.0 * s_img - r_dot))
 
         if has_mesh:
             c_cos, c_tilt, _ = get_surface_geometry_at_coords(pts, ccx, ccy, roll)
@@ -934,7 +1028,7 @@ def get_hybrid_geometry(
             radius_x=r_dot * c_cos,
             radius_y=r_dot,
             angle_rad=c_tilt,
-            feather=0.85,
+            feather=eff_feather,
         )
         c_mask, c_relief = c_mask.to(device), c_relief.to(device)
         full_shadow = torch.maximum(full_shadow, c_sh.to(device) * 0.75)
@@ -950,6 +1044,52 @@ def get_hybrid_geometry(
         full_relief = torch.where(c_mask > 0.1, c_relief, full_relief)
         boxes["chin_mask"] = c_mask
         boxes["chin_relief"] = c_relief
+
+    # Koreň nosa medzi obočím (glabella — kľúčová zóna pre FaceNet / AdaFace periokulárne črty)
+    if "glabella" in dot_pattern.lower() or "4 nálepk" in dot_pattern.lower():
+        if has_mesh and len(pts) > 168:
+            p_g1 = pts[168]
+            p_g2 = pts[6] if len(pts) > 6 else p_g1
+            gcx = float(0.55 * p_g1[0] + 0.45 * p_g2[0])
+            gcy = float(0.55 * p_g1[1] + 0.45 * p_g2[1])
+        else:
+            gcx = (lx + rx) * 0.5
+            gcy = (ly + ry) * 0.5 + 1.0
+
+        gcx = float(np.clip(gcx + offset_x, 6.0, 106.0))
+        gcy = float(np.clip(gcy + offset_y, 6.0, 106.0))
+        r_glab = max(2.5, r_dot * float(glabella_scale))
+        g_pad = int(math.ceil(r_glab)) + 3
+
+        if has_mesh:
+            g_cos_raw, g_tilt, _ = get_surface_geometry_at_coords(pts, gcx, gcy, roll)
+            g_cos = float(np.clip(g_cos_raw, 0.86, 0.98))
+        else:
+            g_cos, g_tilt = 0.94, roll
+
+        g_mask, g_relief, g_sh, _ = create_elliptical_patch_mask(
+            img_size=img_size,
+            center=(gcy, gcx),
+            radius_x=r_glab * g_cos,
+            radius_y=r_glab,
+            angle_rad=g_tilt,
+            feather=eff_feather,
+        )
+        g_mask, g_relief = g_mask.to(device), g_relief.to(device)
+        full_shadow = torch.maximum(full_shadow, g_sh.to(device) * 0.52)
+
+        gcy_i, gcx_i = int(round(gcy)), int(round(gcx))
+        gy1, gy2 = max(0, gcy_i - g_pad), min(img_size, gcy_i + g_pad)
+        gx1, gx2 = max(0, gcx_i - g_pad), min(img_size, gcx_i + g_pad)
+        boxes["glabella_dot"] = (gy1, gy2, gx1, gx2)
+        boxes["foreshortening_glabella"] = float(g_cos)
+        boxes["glabella_radius_eff"] = float(r_glab)
+        boxes.setdefault("dot_geom", {})["glabella_dot"] = (gcx, gcy, float(g_cos), float(g_tilt))
+
+        full_mask = torch.maximum(full_mask, g_mask)
+        full_relief = torch.where(g_mask > 0.1, torch.clamp(g_relief, 0.90, 1.02), full_relief)
+        boxes["glabella_mask"] = g_mask
+        boxes["glabella_relief"] = g_relief
 
     full_mask = torch.clamp(full_mask, 0.0, 1.0)
     boxes["drop_shadow"] = torch.clamp(full_shadow * (1.0 - full_mask), 0.0, 0.25)
@@ -973,7 +1113,7 @@ def generate_printable_sheet(
     landmarks=None,
     masks: dict | None = None,
     geometry: dict | None = None,
-    max_sets: int = 3,
+    max_sets: int = 2,
 ) -> np.ndarray:
     """
     Generuje tlačový hárok (300 DPI) v presnej mierke (100% Actual Size).
@@ -1102,7 +1242,7 @@ def generate_printable_sheet(
         }
 
     items = []
-    for key in ["strip", "left_dot", "right_dot", "chin_dot"]:
+    for key in ["strip", "left_dot", "right_dot", "chin_dot", "glabella_dot"]:
         rendered = _render_region(key)
         if rendered is not None:
             items.append(rendered)
@@ -1115,7 +1255,7 @@ def generate_printable_sheet(
 
     strip_geo = geometry.get("strip", {}) or {}
     strip_w_sc = float(strip_geo.get("strip_w_scale", 1.0))
-    strip_scale_ratio = float(np.clip(strip_w_sc, 0.75, 1.35))
+    strip_scale_ratio = float(np.clip(strip_w_sc, 0.75, 1.50))
     eff_strip_len_mm = STRIP_LEN_MM * strip_scale_ratio
     eff_strip_waist_mm = STRIP_WAIST_MM * strip_scale_ratio
     eff_strip_wings_mm = STRIP_WINGS_MM * strip_scale_ratio
@@ -1145,16 +1285,29 @@ def generate_printable_sheet(
         cv2.FONT_HERSHEY_SIMPLEX, 0.40, (90, 90, 90), 1, cv2.LINE_AA,
     )
 
+    po = _load_printer_calibration()
+    if po is not None:
+        _c_scale = float(po.get("chroma_scale", 0.68))
+        _sat_boost = min(1.36, max(1.15, 0.80 / max(_c_scale, 0.35)))
+        _contrast_gain = 1.24
+        _dark_gamma = 1.12
+    else:
+        _sat_boost = 1.18
+        _contrast_gain = 1.16
+        _dark_gamma = 1.00
+
     def _canon_ts3450_precompensate(rgb_u8: np.ndarray) -> np.ndarray:
         """Pred-kompenzácia pre atramentovú tlačiareň Canon PIXMA TS3450 (PG-545 / CL-546)
-        na bežný A4 papier: S-krivka kontrastu + 1.18x sýtosť + jemné doostrenie hrán."""
-        x = rgb_u8.astype(np.float32) / 255.0
+        kalibrovaná zo zmeraného `printer_only` gamutu (bez viazania na kameru)."""
+        x = np.clip(rgb_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+        if _dark_gamma != 1.0:
+            x = np.power(x, _dark_gamma)
         # 1. S-krivka kontrastu proti vsakovaniu atramentu do papiera
-        x_centered = (x - 0.5) * 1.16
+        x_centered = (x - 0.5) * _contrast_gain
         x_scurve = np.clip(0.5 + x_centered / np.sqrt(1.0 + 0.32 * (x_centered ** 2)), 0.0, 1.0)
         # 2. Zvýšenie farebnej sýtosti (kompenzácia CMY dye desaturácie na matnom papieri)
         luma = 0.299 * x_scurve[..., 0:1] + 0.587 * x_scurve[..., 1:2] + 0.114 * x_scurve[..., 2:3]
-        x_sat = np.clip(luma + (x_scurve - luma) * 1.18, 0.0, 1.0)
+        x_sat = np.clip(luma + (x_scurve - luma) * _sat_boost, 0.0, 1.0)
         out_u8 = np.clip(x_sat * 255.0, 0, 255).astype(np.uint8)
         # 3. Jemný Unsharp Mask proti rozpíjaniu kvapiek atramentu (dot gain)
         blur = cv2.GaussianBlur(out_u8, (0, 0), sigmaX=1.0)
@@ -1303,9 +1456,12 @@ def generate_printable_sheet(
         has_l = "left_dot" in patches
         has_r = "right_dot" in patches
         has_c = "chin_dot" in patches
+        has_g = "glabella_dot" in patches
         l_tex = _to_rgb(patches["left_dot"]) if has_l else None
         r_tex = _to_rgb(patches["right_dot"]) if has_r else None
         c_tex = _to_rgb(patches["chin_dot"]) if has_c else None
+        g_tex = _to_rgb(patches["glabella_dot"]) if has_g else None
+        g_diam_mm = eff_dot_diam_mm * float((geometry.get("glabella_dot") or {}).get("glabella_ratio", 0.75))
 
         rows = [
             ("SADA 1 (hlavna)", 280),
@@ -1324,12 +1480,15 @@ def generate_printable_sheet(
             # Z tvojho anatomického pohľadu: right_dot = pod tvoje ľavé oko, left_dot = pod tvoje pravé oko
             if r_tex is not None:
                 d1, _ = _draw_exact_circle(r_tex, "right_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje LAVE lice")
-                cx += d1 + 75
+                cx += d1 + 65
             if l_tex is not None:
                 d2, _ = _draw_exact_circle(l_tex, "left_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje PRAVE lice")
-                cx += d2 + 75
+                cx += d2 + 65
             if c_tex is not None:
-                _draw_exact_circle(c_tex, "chin_dot", eff_dot_diam_mm, cx, dot_y, "Tvoja BRADA")
+                d3, _ = _draw_exact_circle(c_tex, "chin_dot", eff_dot_diam_mm, cx, dot_y, "Tvoja BRADA")
+                cx += d3 + 65
+            if g_tex is not None:
+                _draw_exact_circle(g_tex, "glabella_dot", g_diam_mm, cx, dot_y, "Koren nosa (Obocie)")
     else:
         cx, cy = 100, 280
         for it in items:
@@ -1386,17 +1545,21 @@ def build_printable_payload(boxes: dict, spec_items: dict, mm_per_px: float):
     Zabezpečuje rovnakú fyzickú mierku (mm) a alpha obrys pre každý nosič.
     """
     r_dot_eff = float(boxes.get("dot_radius_eff", 5.5))
+    r_glab_eff = float(boxes.get("glabella_radius_eff", r_dot_eff * 0.75))
     strip_w_scale = float(boxes.get("strip_w_scale", 1.15))
     strip_angle = float(boxes.get("strip_angle", 0.0))
     cos_by_key = {
         "left_dot": float(boxes.get("foreshortening_left", 0.85)),
         "right_dot": float(boxes.get("foreshortening_right", 0.85)),
         "chin_dot": float(boxes.get("foreshortening_chin", 0.88)),
+        "glabella_dot": float(boxes.get("foreshortening_glabella", 0.94)),
     }
     mask_keys = {"strip": "strip_mask", "left_dot": "left_mask",
-                 "right_dot": "right_mask", "chin_dot": "chin_mask"}
+                 "right_dot": "right_mask", "chin_dot": "chin_mask",
+                 "glabella_dot": "glabella_mask"}
     labels = {"strip": "1. Breathe Right páska na nos", "right_dot": "2. Tvoje ĽAVÉ líce (pod ľavé oko)",
-              "left_dot": "3. Tvoje PRAVÉ líce (pod pravé oko)", "chin_dot": "4. Brada"}
+              "left_dot": "3. Tvoje PRAVÉ líce (pod pravé oko)", "chin_dot": "4. Brada",
+              "glabella_dot": "5. Koreň nosa (Glabella)"}
     masks_np, geo = {}, {}
     for key, (box, tex_size) in spec_items.items():
         y1, y2, x1, x2 = box
@@ -1413,15 +1576,17 @@ def build_printable_payload(boxes: dict, spec_items: dict, mm_per_px: float):
                         "flat_strip": boxes.get("strip_geom"),
                         "label": labels[key]}
         else:
-            geo[key] = {"mm_w": 2.0 * r_dot_eff * mm_per_px, "mm_h": 2.0 * r_dot_eff * mm_per_px,
+            rk_eff = r_glab_eff if key == "glabella_dot" else r_dot_eff
+            geo[key] = {"mm_w": 2.0 * rk_eff * mm_per_px, "mm_h": 2.0 * rk_eff * mm_per_px,
                         "unsquash": 1.0 / max(0.45, cos_by_key.get(key, 0.85)),
                         "rotate_deg": 0.0,
-                        "dot_radius_eff": r_dot_eff,
+                        "dot_radius_eff": rk_eff,
+                        "glabella_ratio": rk_eff / max(1.0, r_dot_eff),
                         "label": labels[key]}
             dg = (boxes.get("dot_geom") or {}).get(key)
             if dg is not None:
                 geo[key]["flat"] = {"cx": dg[0], "cy": dg[1], "cos": dg[2], "tilt": dg[3],
-                                    "r": r_dot_eff, "box": tuple(box), "tex": tuple(tex_size)}
+                                    "r": rk_eff, "box": tuple(box), "tex": tuple(tex_size)}
     return masks_np, geo
 
 
@@ -1684,16 +1849,16 @@ def hybrid_patch_attack(
         delta_scale_strip = 0.50
         delta_scale_dots = 0.50
     else:
-        # Čierna športová páska + čierne športové nálepky
-        base_strip = torch.tensor([-0.54, -0.54, -0.52], device=device).view(1, 3, 1, 1)
-        base_dots = torch.tensor([-0.52, -0.52, -0.50], device=device).view(1, 3, 1, 1)
-        delta_scale_strip = 0.65
-        delta_scale_dots = 0.65
+        # Sýta športová čierna páska + čierne športové nálepky s výrazným kontrastom
+        base_strip = torch.tensor([-0.68, -0.68, -0.66], device=device).view(1, 3, 1, 1)
+        base_dots = torch.tensor([-0.66, -0.66, -0.64], device=device).view(1, 3, 1, 1)
+        delta_scale_strip = 0.75
+        delta_scale_dots = 0.70
 
     # --- Vrstva: paleta (logo) + voliteľná šablóna tvaru ---
     def _prep_tex(tex, key):
         if not is_rgb and strip_style not in ["tan_fabric", "clear_silicone", "clear"]:
-            tex = torch.clamp(tex, -0.98, 0.14)
+            tex = torch.clamp(tex, -0.98, 0.40)
         if palette_t is not None:
             tex = _quantize_to_palette(tex, palette_t)
         if logo_mask is not None:
@@ -1761,7 +1926,8 @@ def hybrid_patch_attack(
             trans_image = F.grid_sample(image_rep, grid, mode="bilinear", padding_mode="border", align_corners=False)
             trans_mask = F.grid_sample(mask_rep, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
             trans_mask = torch.clamp(trans_mask, 0.0, 1.0)
-            adv_eot = (1.0 - trans_mask) * trans_image + trans_mask * trans_canvas
+            trans_canvas_ink = printer_inkjet_forward(trans_canvas)
+            adv_eot = (1.0 - trans_mask) * trans_image + trans_mask * trans_canvas_ink
             # Kamera: rozmazanie, jas/kontrast, teplota farieb, senzorový šum, JPEG
             adv_eot = _camera_pipeline(adv_eot)
             # Baseline: TÁ ISTÁ warpovaná tvár BEZ patcha -> loss meria iba vplyv patcha,
