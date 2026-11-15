@@ -46,6 +46,7 @@ from attacks.hybrid_patch import hybrid_patch_attack, get_hybrid_geometry, gener
 from attacks.ensemble_hybrid_patch import ensemble_hybrid_patch_attack
 from attacks.nasal_strip_patch import nasal_strip_attack, generate_printable_nasal_strip_sheet, create_nasal_strip_mask, compute_nasal_strip_placement
 from models.pad_minifasnet import load_pad_model
+import app_personal_studio
 
 # Globálne nastavenia
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -557,12 +558,23 @@ _live_preview_cache = {
     "mesh_info": None,
 }
 
-def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.0):
+def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.0, dot_radius=5.2):
     if landmarks is None:
         return None
     lx, ly = landmarks[0]
     rx, ry = landmarks[1]
     nx, ny = landmarks[2]
+
+    _, _, boxes = get_hybrid_geometry(
+        landmarks=landmarks,
+        mesh_info=mesh,
+        img_size=112,
+        dot_radius=float(dot_radius) if dot_radius else 5.2,
+        dot_pattern="cheeks_chin",
+        strip_w_scale=float(strip_scale) if strip_scale else 1.0,
+    )
+    sg = boxes.get("strip_geom", {})
+    dg = boxes.get("dot_geom", {})
 
     if nose_is_dot:
         # Nosová bodka konštelácie (Pimple Patches) – drží sa stredu nosového mostíka
@@ -576,37 +588,18 @@ def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.
             strip_x = ((lx + rx) * 0.5) * 2.0
             strip_y = ((ly + ry) * 0.5 + (ny - (ly + ry) * 0.5) * 0.54) * 2.0
     else:
-        # Športová páska na nos – presne rovnaké ukotvenie, aké použije samotný útok
-        place = compute_nasal_strip_placement(landmarks, mesh, width_scale=float(strip_scale) if strip_scale else 1.0)
-        strip_x = float(place["cx"]) * 2.0
-        strip_y = float(place["cy"]) * 2.0
+        strip_x = float(sg.get("cx", (lx + rx) * 0.5)) * 2.0
+        strip_y = float(sg.get("cy", (ly + ry) * 0.5 + (ny - (ly + ry) * 0.5) * 0.54)) * 2.0
 
-    if mesh and "points_3d" in mesh and len(mesh["points_3d"]) > 205:
-        pts = mesh["points_3d"]
-        p_l = pts[205]
-        p_l_in = pts[101] if len(pts) > 101 else p_l
-        left_x = float(0.65 * p_l[0] + 0.35 * p_l_in[0]) * 2.0
-        left_y = (float(0.70 * p_l[1] + 0.30 * p_l_in[1]) + 0.8) * 2.0
-    else:
-        left_x = (lx - (nx - lx) * 0.04) * 2.0
-        left_y = (ly + (ny - ly) * 0.46) * 2.0
-
-    if mesh and "points_3d" in mesh and len(mesh["points_3d"]) > 425:
-        pts = mesh["points_3d"]
-        p_r = pts[425]
-        p_r_in = pts[330] if len(pts) > 330 else p_r
-        right_x = float(0.65 * p_r[0] + 0.35 * p_r_in[0]) * 2.0
-        right_y = (float(0.70 * p_r[1] + 0.30 * p_r_in[1]) + 0.8) * 2.0
-    else:
-        right_x = (rx + (rx - nx) * 0.04) * 2.0
-        right_y = (ry + (ny - ry) * 0.46) * 2.0
-
-    if mesh and "points_3d" in mesh and len(mesh["points_3d"]) > 175:
-        chin_x = float(mesh["points_3d"][175][0]) * 2.0
-        chin_y = (float(mesh["points_3d"][175][1]) - 3.0) * 2.0
-    else:
-        chin_x = ((lx + rx) * 0.5) * 2.0
-        chin_y = (ny + (ny - ly) * 1.32) * 2.0
+    ld = dg.get("left_dot")
+    rd = dg.get("right_dot")
+    cd = dg.get("chin_dot")
+    left_x = float(ld[0]) * 2.0 if ld is not None else (lx - (nx - lx) * 0.04) * 2.0
+    left_y = float(ld[1]) * 2.0 if ld is not None else (ly + (ny - ly) * 0.46) * 2.0
+    right_x = float(rd[0]) * 2.0 if rd is not None else (rx + (rx - nx) * 0.04) * 2.0
+    right_y = float(rd[1]) * 2.0 if rd is not None else (ry + (ny - ry) * 0.46) * 2.0
+    chin_x = float(cd[0]) * 2.0 if cd is not None else ((lx + rx) * 0.5) * 2.0
+    chin_y = float(cd[1]) * 2.0 if cd is not None else (ny + (ny - ly) * 1.32) * 2.0
 
     strip_label = "[N] Nos" if nose_is_dot else "[N] Páska na nos"
     strip_type = "dot" if nose_is_dot else "strip"
@@ -616,6 +609,18 @@ def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.
         "right": {"x": round(right_x, 1), "y": round(right_y, 1), "label": "[P] Pravé líce (vpravo)", "short": "P▲", "color": "#00e676", "type": "dot"},
         "chin": {"x": round(chin_x, 1), "y": round(chin_y, 1), "label": "[B] Brada", "short": "B▲", "color": "#ff9100", "type": "dot"},
     }
+
+def _resolve_hybrid_dot_pattern(constellation_pattern: str) -> str:
+    """Namapuje textovú voľbu rozmiestnenia z UI na interný pattern kľúč."""
+    pat_str = str(constellation_pattern or "").lower()
+    if "glabella" in pat_str or "4 nálepk" in pat_str or "koreň" in pat_str:
+        return "cheeks_chin_glabella"
+    if "3 nálepk" in pat_str or "brada" in pat_str:
+        return "cheeks_chin"
+    if "1 nálepk" in pat_str:
+        return "1_cheek"
+    return "2_cheeks"
+
 
 def get_active_handles_for_attack(attack_name, constellation_pattern):
     is_nasal = attack_name == "Športová páska na nos (Breathe Right)"
@@ -629,8 +634,8 @@ def get_active_handles_for_attack(attack_name, constellation_pattern):
         return {"strip": True, "left": False, "right": False, "chin": False}
 
     if is_hybrid:
-        has_chin = "brada" in pat_str or "3 nálepky" in pat_str
-        has_right = "1 nálepka" not in pat_str
+        has_chin = "brada" in pat_str or "3 nálepk" in pat_str or "4 nálepk" in pat_str
+        has_right = "1 nálepk" not in pat_str
         return {
             "strip": True,
             "left": True,
@@ -707,8 +712,140 @@ body.screen-softbox-active .softbox-indicator-badge {
     letter-spacing: 0.3px;
     font-family: sans-serif;
 }
+/* Automatické skrytie OBS Virtual Camera z výberu kamier */
+select option[value*="OBS" i],
+select option[value*="obs" i],
+select option[label*="OBS" i],
+select option[label*="obs" i] {
+    display: none !important;
+}
 </style>
 <script>
+// Komplexný filter OBS Virtual Camera – vynucuje reálnu fyzickú webkameru na úrovni WebRTC streamu
+(function() {
+    function isObsLabel(lbl) {
+        if (!lbl) return false;
+        const s = lbl.toLowerCase();
+        return s.includes('obs') || s.includes('virtual camera');
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices) {
+        const md = navigator.mediaDevices;
+        const origEnumerate = md.enumerateDevices ? md.enumerateDevices.bind(md) : null;
+        const origGUM = md.getUserMedia ? md.getUserMedia.bind(md) : null;
+
+        if (origEnumerate) {
+            md.enumerateDevices = async function() {
+                const list = await origEnumerate();
+                return list.filter(d => {
+                    if (d.kind === 'videoinput' && isObsLabel(d.label)) {
+                        return false;
+                    }
+                    return true;
+                });
+            };
+        }
+
+        if (origGUM) {
+            md.getUserMedia = async function(constraints) {
+                // 1. Pred-výber: ak už máme známe zariadenia bez OBS, vynútime presné ID skutočnej kamery
+                if (origEnumerate && constraints && constraints.video) {
+                    try {
+                        const rawDevs = await origEnumerate();
+                        const realVideos = rawDevs.filter(d => d.kind === 'videoinput' && d.label && !isObsLabel(d.label));
+                        if (realVideos.length > 0) {
+                            const targetId = realVideos[0].deviceId;
+                            if (typeof constraints.video === 'boolean') {
+                                constraints.video = { deviceId: { exact: targetId } };
+                            } else if (typeof constraints.video === 'object') {
+                                constraints.video.deviceId = { exact: targetId };
+                            }
+                        }
+                    } catch(e) {}
+                }
+
+                // 2. Spustenie streamu
+                const stream = await origGUM(constraints);
+
+                // 3. Kontrola získaného streamu: ak prehliadač predsa otvoril OBS, zastavíme ho a prepneme na reálnu kameru
+                const vTracks = stream.getVideoTracks ? stream.getVideoTracks() : [];
+                const hasObs = vTracks.some(t => isObsLabel(t.label));
+                if (hasObs && origEnumerate) {
+                    vTracks.forEach(t => { try { t.stop(); } catch(e) {} });
+                    try {
+                        const allDevs = await origEnumerate();
+                        const realCam = allDevs.find(d => d.kind === 'videoinput' && d.label && !isObsLabel(d.label));
+                        if (realCam) {
+                            const fixedC = Object.assign({}, constraints);
+                            if (typeof fixedC.video === 'object') {
+                                fixedC.video = Object.assign({}, fixedC.video, { deviceId: { exact: realCam.deviceId } });
+                            } else {
+                                fixedC.video = { deviceId: { exact: realCam.deviceId } };
+                            }
+                            return await origGUM(fixedC);
+                        }
+                    } catch(e) {}
+                }
+
+                return stream;
+            };
+        }
+    }
+
+    // 4. Watchdog: kontroluje aktívne <video> tagy v Gradio a ak prehrávajú OBS logo, prepojí ich na Integrated Camera
+    setInterval(async () => {
+        const videos = document.querySelectorAll('video');
+        for (const vid of videos) {
+            if (vid.srcObject && typeof vid.srcObject.getVideoTracks === 'function') {
+                const tracks = vid.srcObject.getVideoTracks();
+                const isObs = tracks.some(t => isObsLabel(t.label));
+                if (isObs) {
+                    tracks.forEach(t => { try { t.stop(); } catch(e) {} });
+                    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices && navigator.mediaDevices.getUserMedia) {
+                        try {
+                            const devs = await navigator.mediaDevices.enumerateDevices();
+                            const real = devs.find(d => d.kind === 'videoinput' && d.label && !isObsLabel(d.label));
+                            if (real) {
+                                const newStream = await navigator.mediaDevices.getUserMedia({
+                                    video: { deviceId: { exact: real.deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+                                });
+                                vid.srcObject = newStream;
+                                vid.play().catch(() => {});
+                            }
+                        } catch(e) {}
+                    }
+                }
+            }
+        }
+    }, 800);
+
+    // 5. Automatické vyčistenie OBS položky zo všetkých výberových zoznamov (<select>)
+    function cleanObsFromSelects() {
+        document.querySelectorAll('select option').forEach(opt => {
+            const txt = (opt.textContent || opt.innerText || opt.value || opt.label || '').toLowerCase();
+            if (txt.includes('obs') || txt.includes('virtual camera')) {
+                const sel = opt.parentElement;
+                opt.remove();
+                if (sel && sel.tagName === 'SELECT' && sel.options.length > 0) {
+                    sel.selectedIndex = 0;
+                    sel.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+            }
+        });
+    }
+
+    const obsMutObs = new MutationObserver(cleanObsFromSelects);
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', () => {
+            cleanObsFromSelects();
+            obsMutObs.observe(document.body, { childList: true, subtree: true });
+        });
+    } else {
+        cleanObsFromSelects();
+        obsMutObs.observe(document.body, { childList: true, subtree: true });
+    }
+})();
+
 window.__toggleScreenSoftbox = function() {
     const isNow = document.body.classList.toggle('screen-softbox-active');
     let badge = document.getElementById('softbox-badge-el');
@@ -872,24 +1009,25 @@ window.initFaceDragOverlay = function(imgEl) {
                 ctx.shadowBlur = isHover ? 8 : 2;
 
                 const sScale = parseFloat(state.offsets.strip_scale) || 1.0;
-                // Presná 3D veľkosť, klenutie (∩) a náklon pásky z backendu (aby obrys sedel 1:1 s vykreslenou páskou)
+                // Presná 3D veľkosť, motýlie zúženie v strede (∩) a anatomické klenutie nosa
                 const wPx = parseFloat(state.offsets.strip_w_px) || 0;
                 const hPx = parseFloat(state.offsets.strip_h_px) || 0;
-                const sw = wPx > 0 ? wPx : Math.round(44 * sScale);
-                const sh = Math.round(13 * sScale);
-                const arch = parseFloat(state.offsets.strip_arch_px) || Math.round(9.5 * sScale);
+                const sw = wPx > 0 ? wPx : Math.round(54 * sScale);
+                const sh = hPx > 0 ? hPx : Math.round(15 * sScale);
+                const arch = parseFloat(state.offsets.strip_arch_px) || Math.round(9.2 * sScale);
                 const sAng = (parseFloat(state.offsets.strip_angle_deg) || 0) * Math.PI / 180.0;
                 const xL = -sw/2, xR = sw/2;
-                const yTop = -sh/2, yBot = sh/2;
+                const hwHalf = sh * 0.48;
+                const hcHalf = sh * 0.34;
 
                 ctx.save();
                 ctx.translate(h.x, h.y);
                 ctx.rotate(sAng);
                 ctx.beginPath();
-                ctx.moveTo(xL, yTop + arch);
-                ctx.quadraticCurveTo(0, yTop - arch, xR, yTop + arch);
-                ctx.lineTo(xR, yBot + arch);
-                ctx.quadraticCurveTo(0, yBot - arch, xL, yBot + arch);
+                ctx.moveTo(xL, -hwHalf + arch);
+                ctx.quadraticCurveTo(0, -hcHalf, xR, -hwHalf + arch);
+                ctx.lineTo(xR, hwHalf + arch);
+                ctx.quadraticCurveTo(0, hcHalf, xL, hwHalf + arch);
                 ctx.closePath();
                 ctx.fill();
                 ctx.stroke();
@@ -899,7 +1037,7 @@ window.initFaceDragOverlay = function(imgEl) {
                 ctx.font = "bold 9px monospace";
                 ctx.fillStyle = h.color;
                 ctx.textAlign = "center";
-                ctx.fillText(h.short, h.x, h.y + yTop - 4);
+                ctx.fillText(h.short, h.x, h.y - hcHalf - 5);
             } else {
                 ctx.fillStyle = isHover ? "rgba(213, 0, 249, 0.25)" : "rgba(0, 0, 0, 0.05)";
                 ctx.strokeStyle = h.color;
@@ -1210,7 +1348,10 @@ def render_live_placement_preview(
                 112, (place["cy"], place["cx"]),
                 place["eff_w"], place["eff_hc"], place["eff_hw"],
                 place["angle"], place["yaw"],
+                feather=0.55,
                 arch_factor=place["arch"], arch_drop_px=place["arch_px"],
+                arch_drop_l=place.get("arch_drop_l"), arch_drop_r=place.get("arch_drop_r"),
+                cos_wall_l=place.get("cos_wall_l", 0.78), cos_wall_r=place.get("cos_wall_r", 0.78),
             )
             m_np = mask.squeeze().cpu().numpy()
             r_np = relief.squeeze().cpu().numpy()
@@ -1292,7 +1433,7 @@ def render_live_placement_preview(
 
         # Hybrid Patch (Páska na nos + Pimple Patches) / BioMesh-SpecPatch
         elif ("Hybrid Patch" in str(attack_name)) or ("BioMesh-SpecPatch" in str(attack_name)):
-            dot_pat = "cheeks_chin" if "3 nálepky" in str(constellation_pattern) else ("1_cheek" if "1 nálepka" in str(constellation_pattern) else "2_cheeks")
+            dot_pat = _resolve_hybrid_dot_pattern(constellation_pattern)
             s_w_scale = float(strip_scale) if strip_scale is not None else 1.0
             f_mask, f_relief, boxes = get_hybrid_geometry(
                 landmarks=lms,
@@ -1355,12 +1496,12 @@ def render_live_placement_preview(
 
             for c in range(3):
                 lit_s = s_col[c] * gain_n * sr_np
-                canvas_f[:, :, c] = (1.0 - sm_np * 0.93) * canvas_f[:, :, c] + (sm_np * 0.93) * lit_s
+                canvas_f[:, :, c] = (1.0 - sm_np) * canvas_f[:, :, c] + sm_np * lit_s
                 lit_d = d_col[c] * gain_c * fr_np
-                canvas_f[:, :, c] = (1.0 - dm_np * 0.93) * canvas_f[:, :, c] + (dm_np * 0.93) * lit_d
+                canvas_f[:, :, c] = (1.0 - dm_np) * canvas_f[:, :, c] + dm_np * lit_d
 
-            psf_blur = cv2.GaussianBlur(canvas_f, (5, 5), sigmaX=0.52)
-            halo_w = np.clip(cv2.GaussianBlur(fm_np, (3, 3), sigmaX=0.7) * 1.15, 0.0, 1.0)[:, :, None]
+            psf_blur = cv2.GaussianBlur(canvas_f, (3, 3), sigmaX=0.45)
+            halo_w = np.clip(cv2.GaussianBlur(fm_np, (3, 3), sigmaX=0.55) * 0.30, 0.0, 0.30)[:, :, None]
             canvas = np.clip((1.0 - halo_w) * canvas_f + halo_w * psf_blur, 0, 255).astype(np.uint8)
 
             cur_tot_pct = float(f_mask.sum().item()) / (112.0 * 112.0) * 100.0
@@ -1372,6 +1513,7 @@ def render_live_placement_preview(
         base_coords = extract_base_patch_coords(
             lms, mesh, nose_is_dot=nose_is_dot,
             strip_scale=float(strip_scale) if strip_scale is not None else 1.0,
+            dot_radius=float(patch_radius) if patch_radius is not None else 5.2,
         )
         active_handles = get_active_handles_for_attack(attack_name, constellation_pattern)
         offsets_dict = {
@@ -1432,7 +1574,7 @@ def render_ar_stream_frame(
         scale = 3
         out = cv2.resize(face_112, (112 * scale, 112 * scale), interpolation=cv2.INTER_LINEAR)
 
-        dot_pat = "cheeks_chin" if "3 nálepky" in str(constellation_pattern) else ("1_cheek" if "1 nálepka" in str(constellation_pattern) else "2_cheeks")
+        dot_pat = _resolve_hybrid_dot_pattern(constellation_pattern)
         r_px = float(patch_radius) if patch_radius else 5.5
         s_w_scale = float(strip_scale) if strip_scale else 1.0
         _, _, boxes = get_hybrid_geometry(
@@ -1470,13 +1612,15 @@ def render_ar_stream_frame(
             ("right_dot", "[L] TVOJE LAVE ^", (0, 230, 118)),
             ("left_dot", "[P] TVOJE PRAVE ^", (213, 0, 249)),
             ("chin_dot", "[B] BRADA ^", (255, 145, 0)),
+            ("glabella_dot", "[G] KOREN NOSA ^", (255, 215, 0)),
         ]
         for dkey, dlabel, dcol in dot_meta:
             if dkey not in dot_geom:
                 continue
             cx, cy, d_cos, d_tilt = dot_geom[dkey]
+            r_draw = float(boxes.get("glabella_radius_eff", r_px * 0.75)) if dkey == "glabella_dot" else r_px
             center_pt = (int(round(cx * scale)), int(round(cy * scale)))
-            axes = (max(4, int(round(r_px * d_cos * scale))), max(4, int(round(r_px * scale))))
+            axes = (max(4, int(round(r_draw * d_cos * scale))), max(4, int(round(r_draw * scale))))
             ang_deg = float(d_tilt * 180.0 / np.pi)
             cv2.ellipse(out, center_pt, axes, ang_deg, 0, 360, dcol, 2, cv2.LINE_AA)
             cv2.drawMarker(out, center_pt, dcol, cv2.MARKER_CROSS, 10, 2)
@@ -1660,12 +1804,7 @@ def run_attack(
         )
     elif ("Hybrid Patch" in str(attack_name)) or ("BioMesh-SpecPatch" in str(attack_name)):
         h_iters = int(num_iter)
-        if "3 nálepky" in str(constellation_pattern):
-            dot_pat = "cheeks_chin"
-        elif "1 nálepka" in str(constellation_pattern):
-            dot_pat = "1_cheek"
-        else:
-            dot_pat = "2_cheeks"
+        dot_pat = _resolve_hybrid_dot_pattern(constellation_pattern)
 
         # Jediný zdroj pravdy: viditeľný selector patch_position (hybrid_style_mode iba ak je explicitne aktívny)
         style_str = str(patch_position) if patch_position else str(hybrid_style_mode or "")
@@ -1731,8 +1870,6 @@ def run_attack(
                     for k in core_order
                     if k in models_dict and models_dict[k] is not None
                 }
-                if "BenchmarkCNN" in ens_models and "BenchmarkCNN (Finetuned)" in ens_models:
-                    ens_models.pop("BenchmarkCNN", None)
                 holdout_model_name = None
             else:
                 # Black-Box Leave-One-Out: trénuj na zvyšných, vynechaj cieľový model (aj sesterský BenchmarkCNN variant)
@@ -1751,7 +1888,6 @@ def run_attack(
             if not ens_models:
                 ens_models = {model_name: model}
 
-            bb_priors = None
             if holdout_model_name is not None:
                 bb_priors = {
                     "ArcFace": 2.25 if holdout_model_name == "AdaFace" else 1.45,
@@ -1761,23 +1897,45 @@ def run_attack(
                     "BenchmarkCNN": 1.25,
                     "BenchmarkCNN (Finetuned)": 1.25,
                 }
+            else:
+                bb_priors = {
+                    "FaceNet": 1.00,
+                    "FaceNet (CASIA)": 0.95,
+                    "ArcFace": 1.55,
+                    "AdaFace": 1.40,
+                    "BenchmarkCNN": 1.05,
+                    "BenchmarkCNN (Finetuned)": 1.55,
+                }
 
-            # Zistíme priradenú osobu v 1:N galérii a jej centroidy pre jednotlivé modely
+            # Zistíme priradenú osobu v 1:N galérii (len pri silnej zhode) + impostor centroidy pre v2
             target_gallery = get_model_gallery(model, model_name)
             matched_person = None
             best_clean_g = -1.0
             for p_key, c_emb in target_gallery.items():
-                sc = F.cosine_similarity(orig_emb, c_emb).item()
+                sc = F.cosine_similarity(orig_emb, c_emb.to(orig_emb.device)).item()
                 if sc > best_clean_g:
                     best_clean_g = sc
                     matched_person = p_key
 
             g_cent = {}
-            if matched_person is not None:
+            imp_cent = {}
+            if matched_person is not None and best_clean_g > 0.45:
                 for k_m, m_obj in ens_models.items():
                     gal_m = get_model_gallery(m_obj, k_m)
                     if matched_person in gal_m:
-                        g_cent[k_m] = gal_m[matched_person]
+                        v_self = gal_m[matched_person].to(orig_emb.device)
+                        g_cent[k_m] = v_self
+                        best_imp, min_imp_s = None, float("inf")
+                        for o_key, o_emb in gal_m.items():
+                            if o_key == matched_person:
+                                continue
+                            vo = o_emb.to(orig_emb.device)
+                            cs = F.cosine_similarity(v_self, vo).mean().item()
+                            if cs < min_imp_s:
+                                min_imp_s = cs
+                                best_imp = vo
+                        if best_imp is not None:
+                            imp_cent[k_m] = best_imp
 
             adv_tensor, printable_sheet, hybrid_info = ensemble_hybrid_patch_attack(
                 models=ens_models,
@@ -1789,14 +1947,23 @@ def run_attack(
                 num_iter=h_iters,
                 lr=0.11,
                 eot=True,
-                grad_avg=False,
-                feature_weight=0.35 if holdout_model_name is not None else 0.28,
-                input_diversity=bool(holdout_model_name is not None),
+                grad_avg=True,
+                momentum=0.90,
+                update_rule="sign_adam",
+                feature_weight=0.55,
+                feature_margin=0.45,
+                input_diversity=True,
                 multiscale=True,
-                ti_kernel=3,
+                ti_kernel=5,
+                naturalness_weight=0.003,
+                reg_weight=0.0015,
                 pad_model=pad_detector,
-                pad_weight=3.20 if pad_detector is not None else 0.0,
+                pad_weight=0.95 if pad_detector is not None else 0.0,
                 gallery_centroids=g_cent if g_cent else None,
+                impostor_centroids=imp_cent if imp_cent else None,
+                impostor_weight=0.55,
+                eot_batch=12,
+                init_mode="illusion",
                 arch_priors=bb_priors,
                 palette=chosen_palette,
                 logo_mask=chosen_logo_mask,
@@ -2181,6 +2348,7 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                             choices=[
                                 "2 nálepky: Obe líca",
                                 "3 nálepky: Obe líca + Brada",
+                                "4 nálepky: Líca + Brada + Koreň nosa (Glabella)",
                                 "1 nálepka: Iba ľavé líce"
                             ],
                             value="2 nálepky: Obe líca",
@@ -2194,12 +2362,12 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                         strip_preset_dropdown = gr.Dropdown(
                             choices=[
                                 "1. Reálna Breathe Right (1:1 / mierka 1.0)",
-                                "2. Športová stredná (mierka 1.15)",
-                                "3. Zosilnená páska (mierka 1.25)",
-                                "4. Robustná široká (mierka 1.35)",
+                                "2. Mierne širšia (mierka 1.10)",
+                                "3. Zosilnená páska (mierka 1.20)",
+                                "4. Diskrétna úzka (mierka 0.90)",
                                 "Vlastná páska (posuvník)",
                             ],
-                            value="2. Športová stredná (mierka 1.15)",
+                            value="1. Reálna Breathe Right (1:1 / mierka 1.0)",
                             label="Predvoľba pásky na nos",
                             filterable=False,
                             elem_classes=["strict-select"],
@@ -2238,20 +2406,20 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
 
                     with gr.Row():
                         strip_scale_slider = gr.Slider(
-                            minimum=0.7,
-                            maximum=1.50,
+                            minimum=0.75,
+                            maximum=1.40,
                             value=1.0,
                             step=0.05,
-                            label="Veľkosť pásky na nos (1.0 = reálna 58 mm Breathe Right)",
+                            label="Veľkosť pásky na nos (1.0 = anatomický Breathe Right oblúk / 1.10 = širšia)",
                             scale=2,
                             visible=True
                         )
                         patch_radius_slider = gr.Slider(
                             minimum=2.5,
                             maximum=7.5,
-                            value=4.6,
+                            value=5.5,
                             step=0.2,
-                            label="Veľkosť nálepiek na lícach (4.6 px = 15 mm kruh)",
+                            label="Veľkosť nálepiek na lícach (5.5 px = 16 mm kruh)",
                             scale=2,
                             visible=True
                         )
@@ -2301,7 +2469,7 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                         with gr.Row():
                             epsilon_slider = gr.Slider(minimum=1/255.0, maximum=32/255.0, value=8/255.0, step=1/255.0, label="Epsilon (sila šumu)", visible=False)
                             alpha_slider = gr.Slider(minimum=1/255.0, maximum=10/255.0, value=2/255.0, step=1/255.0, label="Alpha (krok)", visible=False)
-                            iter_slider = gr.Slider(minimum=10, maximum=250, value=85, step=5, label="Počet iterácií", visible=True)
+                            iter_slider = gr.Slider(minimum=10, maximum=250, value=120, step=5, label="Počet iterácií", visible=True)
 
                         with gr.Group(visible=True) as offsets_accordion:
                             gr.Markdown("##### Jemný posun prvkov (px)")
@@ -2473,14 +2641,14 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
 
                     def on_strip_preset_change(choice, cur_r, img, attack_nm, p_pos, p_sz, c_pat, sox, soy, lox, loy, rox, roy, cox, coy):
                         c_str = str(choice).strip()
-                        if c_str.startswith("2.") or "1.15" in c_str:
-                            s_val = 1.15
-                        elif c_str.startswith("3.") or "1.25" in c_str:
-                            s_val = 1.25
-                        elif c_str.startswith("4.") or "1.35" in c_str:
-                            s_val = 1.35
-                        elif c_str.startswith("1.") or "Reálna" in c_str or "1.0" in c_str:
+                        if c_str.startswith("1.") or "1.0" in c_str:
                             s_val = 1.0
+                        elif c_str.startswith("2.") or "1.10" in c_str:
+                            s_val = 1.10
+                        elif c_str.startswith("3.") or "1.20" in c_str:
+                            s_val = 1.20
+                        elif c_str.startswith("4.") or "0.90" in c_str:
+                            s_val = 0.90
                         else:
                             return gr.update(), gr.update(), gr.update(), gr.update()
 
@@ -3136,6 +3304,238 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
             inputs=[],
             outputs=[finetune_status, model_dropdown]
         )
+
+        # TAB 3: Osobný multi-photo útok & kalibrácia vlastnej tlačiarne
+        with gr.TabItem("Osobný útok & Kalibrácia tlačiarne"):
+            _init_classes = get_dataset_classes()
+            _init_profile = "brandajsky_peter" if "brandajsky_peter" in _init_classes else (_init_classes[0] if _init_classes else "user_custom")
+            _init_gallery, _init_profile_md = app_personal_studio.list_profile_photos(_init_profile, DATASET_DIR)
+
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gr.Markdown("### 1. Fotky profilu (viac záberov naraz)")
+                    studio_person_dropdown = gr.Dropdown(
+                        choices=_init_classes,
+                        value=_init_profile,
+                        label="Profil osoby (vyber existujúci alebo napíš nový identifikátor)",
+                        allow_custom_value=True,
+                    )
+                    with gr.Row():
+                        studio_source_radio = gr.Radio(
+                            ["Webkamera", "Nahrať viac fotiek naraz"],
+                            value="Webkamera",
+                            label="Spôsob pridania fotiek",
+                            scale=2,
+                        )
+                        studio_flip_cam_btn = gr.Button("↔️ Otočiť kameru L/P", variant="secondary", size="sm", scale=1)
+                        studio_light_btn = gr.Button("💡 Prisvietenie tváre", variant="secondary", size="sm", scale=1, elem_classes=["light-toggle-btn"])
+
+                    studio_webcam = gr.Image(
+                        sources=["webcam"],
+                        streaming=False,
+                        type="pil",
+                        webcam_options=gr.WebcamOptions(mirror=False, constraints={"video": {"width": {"ideal": 1920}, "height": {"ideal": 1080}}}),
+                        label="Webkamera (odfoť sa viac krát s mierne iným uhlom/výrazom)",
+                        visible=True,
+                    )
+                    studio_multi_upload = gr.File(
+                        file_count="multiple",
+                        file_types=["image"],
+                        label="Vyber 1 alebo viac fotiek osoby (PNG / JPG)",
+                        visible=False,
+                    )
+                    with gr.Row():
+                        studio_save_btn = gr.Button("📸 Uložiť fotku / dávku do profilu", variant="primary")
+                        studio_undo_btn = gr.Button("↩️ Zmazať poslednú", variant="secondary")
+
+                    studio_save_status = gr.Textbox(label="Status profilu", lines=2)
+                    studio_profile_md = gr.Markdown(value=_init_profile_md)
+                    studio_gallery = gr.Gallery(
+                        value=_init_gallery,
+                        label="Fotky v profile (použijú sa na tréning)",
+                        columns=5,
+                        height=190,
+                        object_fit="cover",
+                    )
+
+                    gr.Markdown("### 2. Voliteľná kalibrácia vlastnej tlačiarne (bez viazania na kameru)")
+                    studio_calib_status_md = gr.Markdown(value=app_personal_studio.get_calib_status_text())
+                    with gr.Row():
+                        studio_gen_calib_btn = gr.Button("1. Vygenerovať kalibračný hárok (A4 PDF)", variant="secondary")
+                        studio_reset_calib_btn = gr.Button("Resetovať kalibráciu", variant="secondary")
+                    studio_calib_pdf_file = gr.File(label="Kalibračný A4 PDF hárok (vytlač na 100 % mierku)")
+                    studio_calib_target_preview = gr.Image(label="Náhľad kalibračného hárku", type="filepath", height=220)
+                    studio_calib_photo = gr.Image(
+                        sources=["webcam", "upload"],
+                        streaming=False,
+                        type="pil",
+                        webcam_options=gr.WebcamOptions(mirror=False, constraints={"video": {"width": {"ideal": 1920}, "height": {"ideal": 1080}}}),
+                        label="Odfotený alebo nahraný vytlačený kalibračný hárok",
+                    )
+                    studio_fit_calib_btn = gr.Button("2. Nakalibrovať tlačiareň z fotky hárku", variant="primary")
+                    studio_calib_fit_log = gr.Textbox(label="Výsledok kalibrácie tlačiarne", lines=3)
+
+                with gr.Column(scale=1):
+                    gr.Markdown("### 3. Osobný BioMesh-SpecPatch v2 + A4 PDF na tlač")
+                    studio_pattern_radio = gr.Radio(
+                        [
+                            "3 nálepky: Obe líca + Brada (Odporúčané)",
+                            "2 nálepky: Obe líca (Najnenápadnejšie)",
+                            "4 nálepky: Obe líca + Brada + Koreň nosa",
+                        ],
+                        value="3 nálepky: Obe líca + Brada (Odporúčané)",
+                        label="Konfigurácia nálepiek (do PDF sa vytlačí celá modulárna sada)",
+                    )
+                    with gr.Row():
+                        studio_size_dropdown = gr.Dropdown(
+                            [
+                                "Wide (r=6.8, w=1.28) — Najsilnejšie",
+                                "Standard (r=5.8, w=1.10) — Vyvážené",
+                            ],
+                            value="Wide (r=6.8, w=1.28) — Najsilnejšie",
+                            label="Veľkosť nálepiek",
+                        )
+                        studio_style_radio = gr.Radio(
+                            ["RGB (Plný efekt)", "Athlete-Black (Nenápadné)"],
+                            value="RGB (Plný efekt)",
+                            label="Vizuálny štýl",
+                        )
+                    with gr.Row():
+                        studio_arcface_chk = gr.Checkbox(value=True, label="Silnejší ArcFace + PAD prior (odporúčané)")
+                        studio_hybrid_chk = gr.Checkbox(value=True, label="Hybridná regularizácia pri 1–2 fotkách")
+                    studio_iter_slider = gr.Slider(40, 140, value=100, step=10, label="Počet iterácií (základ 2ch; modulárne doplnky +85 %)")
+                    studio_train_btn = gr.Button("🚀 Natrénovať osobný útok na fotkách profilu + PDF", variant="primary")
+
+                    studio_train_status = gr.Textbox(label="Súhrn tréningu a skóre modelov", lines=10)
+                    studio_sheet_pdf_out = gr.File(label="Stiahnuť 300 DPI A4 PDF na tlač (100 % mierka)")
+                    studio_face_preview = gr.Image(label="Náhľad útoku na fotkách profilu (pred / po)", type="numpy")
+                    studio_sheet_preview = gr.Image(label="Náhľad 300 DPI A4 tlačového hárku", type="numpy")
+
+            def _toggle_studio_source(choice):
+                if choice == "Webkamera":
+                    return gr.update(visible=True), gr.update(visible=False)
+                return gr.update(visible=False), gr.update(visible=True)
+
+            studio_source_radio.change(
+                fn=_toggle_studio_source,
+                inputs=[studio_source_radio],
+                outputs=[studio_webcam, studio_multi_upload],
+                show_progress="hidden",
+            )
+
+            studio_flip_cam_btn.click(
+                fn=None, inputs=[], outputs=[],
+                js="() => { if (window.__toggleWebcamFlip) window.__toggleWebcamFlip(); }",
+            )
+            studio_light_btn.click(
+                fn=None, inputs=[], outputs=[],
+                js="() => { if (window.__toggleScreenSoftbox) window.__toggleScreenSoftbox(); }",
+            )
+
+            def _refresh_studio_profile(name):
+                files, md = app_personal_studio.list_profile_photos(name, DATASET_DIR)
+                return files, md
+
+            studio_person_dropdown.change(
+                fn=_refresh_studio_profile,
+                inputs=[studio_person_dropdown],
+                outputs=[studio_gallery, studio_profile_md],
+                show_progress="hidden",
+            )
+
+            def _save_studio_media(web_img, multi_files, name, mode):
+                if mode == "Webkamera":
+                    status_msg, _ = save_image_to_dataset(web_img, name)
+                    files, md = app_personal_studio.list_profile_photos(name, DATASET_DIR)
+                else:
+                    files, md, status_msg = app_personal_studio.add_files_to_profile(
+                        multi_files, name, save_image_to_dataset, DATASET_DIR
+                    )
+                classes = get_dataset_classes()
+                pid = app_personal_studio.normalize_person_id(name)
+                return (
+                    status_msg,
+                    files,
+                    md,
+                    gr.update(choices=classes, value=pid),
+                    gr.update(choices=classes),
+                    gr.update(choices=classes),
+                )
+
+            studio_save_btn.click(
+                fn=_save_studio_media,
+                inputs=[studio_webcam, studio_multi_upload, studio_person_dropdown, studio_source_radio],
+                outputs=[studio_save_status, studio_gallery, studio_profile_md, studio_person_dropdown, tab1_person_name, person_name_input],
+            )
+
+            def _undo_studio_photo(name):
+                files, md, msg = app_personal_studio.undo_last_profile_photo(
+                    name, DATASET_DIR, gallery_cache, GALLERY_CACHE_FILE
+                )
+                classes = get_dataset_classes()
+                return (
+                    msg,
+                    files,
+                    md,
+                    gr.update(choices=classes),
+                    gr.update(choices=classes),
+                    gr.update(choices=classes),
+                )
+
+            studio_undo_btn.click(
+                fn=_undo_studio_photo,
+                inputs=[studio_person_dropdown],
+                outputs=[studio_save_status, studio_gallery, studio_profile_md, studio_person_dropdown, tab1_person_name, person_name_input],
+            )
+
+            studio_gen_calib_btn.click(
+                fn=app_personal_studio.app_generate_calib_sheet,
+                inputs=[],
+                outputs=[studio_calib_target_preview, studio_calib_pdf_file, studio_calib_status_md],
+            )
+            studio_fit_calib_btn.click(
+                fn=app_personal_studio.app_fit_printer_calib,
+                inputs=[studio_calib_photo],
+                outputs=[studio_calib_fit_log, studio_calib_status_md],
+            )
+            studio_reset_calib_btn.click(
+                fn=app_personal_studio.app_reset_printer_calib,
+                inputs=[],
+                outputs=[studio_calib_fit_log, studio_calib_status_md],
+            )
+
+            def _run_studio_handler(name, pattern_c, size_c, style_c, arc_b, hyb_b, iters, progress=gr.Progress()):
+                return app_personal_studio.run_personal_studio_training(
+                    person_name=name,
+                    dot_pattern_choice=pattern_c,
+                    size_preset=size_c,
+                    style_choice=style_c,
+                    arcface_boost=arc_b,
+                    use_hybrid_if_few=hyb_b,
+                    num_iter=iters,
+                    models_dict=models_dict,
+                    pad_detector=pad_detector,
+                    mtcnn=mtcnn,
+                    get_model_gallery_fn=get_model_gallery,
+                    dataset_dir=DATASET_DIR,
+                    device=DEVICE,
+                    progress=progress,
+                )
+
+            studio_train_btn.click(
+                fn=_run_studio_handler,
+                inputs=[
+                    studio_person_dropdown,
+                    studio_pattern_radio,
+                    studio_size_dropdown,
+                    studio_style_radio,
+                    studio_arcface_chk,
+                    studio_hybrid_chk,
+                    studio_iter_slider,
+                ],
+                outputs=[studio_face_preview, studio_sheet_preview, studio_sheet_pdf_out, studio_train_status],
+                show_progress="full",
+            )
 
 if __name__ == "__main__":
     # Vytvorenie zložky na dáta ak neexistuje
