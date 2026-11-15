@@ -1,0 +1,6 @@
+tag,notes,occ_pct,pad_clean_pct,pad_webcam_pct,mean_all_clean,worst_model_clean,worst_sim_clean,mean_all_webcam,worst_model_webcam,worst_sim_webcam,arcface_clean,arcface_asr50,arcface_webcam,adaface_clean,adaface_asr50,adaface_webcam,facenet_clean,facenet_asr50,facenet_casia_clean,benchcnn_clean,benchft_clean
+LOO_Peter_no_ArcFace_2ch,LOO Black-Box (held-out: ArcFace),3.7,41.77,34.48,0.4963,ArcFace,0.6354,0.4726,ArcFace,0.5932,0.6354,16.7,0.5932,0.5076,50.0,0.4942,0.4738,50.0,0.4497,0.4556,0.4556
+LOO_Peter_no_ArcFace_wide,LOO Black-Box (held-out: ArcFace),4.79,37.6,41.41,0.4351,ArcFace,0.6107,0.4128,ArcFace,0.568,0.6107,16.7,0.568,0.4866,50.0,0.4613,0.3704,83.3,0.3689,0.3871,0.3871
+LOO_Peter_no_AdaFace_2ch,LOO Black-Box (held-out: AdaFace),3.7,36.62,38.57,0.5235,ArcFace,0.6375,0.4977,AdaFace,0.5991,0.6375,0.0,0.5886,0.6327,16.7,0.5991,0.469,66.7,0.4299,0.486,0.486
+LOO_Peter_no_AdaFace_wide,LOO Black-Box (held-out: AdaFace),4.79,37.01,40.53,0.4791,AdaFace,0.6355,0.4544,AdaFace,0.5979,0.6029,16.7,0.5679,0.6355,16.7,0.5979,0.4117,66.7,0.4345,0.3951,0.3951
+LOO_Peter_no_FaceNetFam_2ch,LOO Black-Box (held-out: FaceNet),3.7,44.46,49.4,0.5287,ArcFace,0.6145,0.5105,ArcFace,0.5788,0.6145,0.0,0.5788,0.5288,50.0,0.5111,0.5728,50.0,0.5442,0.456,0.456

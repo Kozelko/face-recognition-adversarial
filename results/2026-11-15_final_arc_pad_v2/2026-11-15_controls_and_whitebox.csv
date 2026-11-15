@@ -1,0 +1,15 @@
+id,group,target,desc,occ_pct,pad_clean_pct,mean_clean,worst_model,worst_sim,webcam_worst,ArcFace,AdaFace,FaceNet,FaceNet_CASIA,BenchmarkCNN,BenchmarkCNN_FT,ArcFace_ASR50,AdaFace_ASR50,FaceNet_ASR50,ArcFace_webcam,AdaFace_webcam,FaceNet_webcam
+A0_Clean_Face,Control,none,Čistá neupravená tvár (0 % oklúzie),0.0,86.99,0.7806,FaceNet,0.844,0.8323,0.6926,0.6975,0.844,0.8347,0.8074,0.8074,6.7,0.0,0.0,0.6689,0.6773,0.8323
+A1_Plain_Tan_2ch,Control,none,Obyčajná telová Breathe Right + telové bodky (bez opt.),4.61,86.39,0.7141,FaceNet,0.7868,0.7729,0.6592,0.661,0.7868,0.7342,0.7217,0.7217,6.7,0.0,3.3,0.634,0.6402,0.7729
+A2_Plain_White_2ch,Control,none,Obyčajný biely leukoplast / páska (bez opt.),4.61,16.89,0.683,FaceNet (CASIA),0.7279,0.7255,0.6556,0.6294,0.7203,0.7279,0.6825,0.6825,6.7,3.3,6.7,0.6311,0.6079,0.7054
+A3_Plain_Black_2ch,Control,none,Obyčajná čierna športová páska (bez opt.),4.61,73.58,0.6223,FaceNet,0.7042,0.6766,0.6587,0.6485,0.7042,0.5477,0.5874,0.5874,3.3,0.0,3.3,0.6221,0.6247,0.6766
+A4_Random_Noise_2ch,Control,none,Neoptimalizovaný náhodný RGB šum (bez opt.),4.61,87.98,0.6707,FaceNet,0.7363,0.7139,0.6599,0.6689,0.7363,0.6314,0.664,0.664,6.7,0.0,0.0,0.6333,0.6399,0.7139
+A5_Plain_Black_4zones,Control,none,Obyčajná čierna športová páska v 4 zónach r=7.6 (bez opt.),9.17,74.38,0.5851,FaceNet,0.641,0.6107,0.6191,0.6119,0.641,0.5348,0.552,0.552,3.3,6.7,6.7,0.5867,0.5868,0.6107
+Ours_Tier_A_MaxBreak_RGB_universal,Ours_Ensemble,6-model+PAD,Max-Break RGB + Chevron,4.61,79.34,0.573,ArcFace,0.6173,0.5903,0.6173,0.6016,0.5658,0.5079,0.5728,0.5728,10.0,6.7,33.3,0.5903,0.5863,0.5605
+Ours_Tier_B_Carbon_Chevron_universal,Ours_Ensemble,6-model+PAD,Matny Karbon + Biely Chevron,4.61,73.53,0.5465,ArcFace,0.5801,0.5702,0.5801,0.5499,0.5694,0.4909,0.5442,0.5442,13.3,30.0,26.7,0.5475,0.5222,0.5702
+Ours_K4_Universal_4zones,Ours_Ensemble,6-model+PAD,Náš univerzálny 4-zónový 6/6 patch (8.6 %),9.17,86.02,0.4735,ArcFace,0.5225,0.5054,0.5225,0.501,0.4406,0.4649,0.456,0.456,43.3,50.0,80.0,0.5054,0.4933,0.4391
+WB_ArcFace_2ch_real_noPAD,WhiteBox,ArcFace,"White-box ArcFace (2_cheeks 4.6%, bez PAD obmedzenia)",4.61,81.5,0.6026,FaceNet,0.6305,0.6159,0.5641,0.6136,0.6305,0.6012,0.603,0.603,16.7,0.0,20.0,0.5422,0.5918,0.6159
+WB_ArcFace_2ch_wide_noPAD,WhiteBox,ArcFace,"White-box ArcFace (2_cheeks Wide 5.9%, bez PAD)",5.92,83.67,0.584,FaceNet,0.6221,0.6037,0.5491,0.6181,0.6221,0.5727,0.5711,0.5711,13.3,3.3,13.3,0.5263,0.5949,0.6037
+WB_ArcFace_4zones_8pct_noPAD,WhiteBox,ArcFace,"White-box ArcFace (4 zóny r=7.6, bez PAD obmedzenia)",9.17,84.29,0.5449,FaceNet,0.6276,0.6125,0.4515,0.5593,0.6276,0.5659,0.5326,0.5326,80.0,13.3,13.3,0.4413,0.5398,0.6125
+WB_AdaFace_2ch_real_noPAD,WhiteBox,AdaFace,"White-box AdaFace (2_cheeks 4.6%, bez PAD obmedzenia)",4.61,75.83,0.5818,ArcFace,0.6347,0.6021,0.6347,0.481,0.6109,0.5872,0.5885,0.5885,0.0,53.3,16.7,0.6021,0.4638,0.5938
+WB_FaceNet_2ch_real_noPAD,WhiteBox,FaceNet,"White-box FaceNet (2_cheeks 4.6%, štýl AdvSticker)",4.61,81.45,0.53,ArcFace,0.6406,0.6111,0.6406,0.6303,0.2368,0.5161,0.5782,0.5782,3.3,3.3,93.3,0.6111,0.5982,0.2364
