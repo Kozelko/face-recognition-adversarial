@@ -22,7 +22,7 @@ from PIL import Image
 from torchvision import transforms
 
 from attacks.constellation_patch import extract_landmarks
-from attacks.ensemble_hybrid_patch import apply_patch_set, ensemble_hybrid_patch_attack
+from attacks.ensemble_hybrid_patch import apply_patch_set, ensemble_hybrid_patch_attack, select_impostor_centroids
 from attacks.hybrid_patch import (
     _camera_pipeline,
     _load_printer_calibration,
@@ -344,11 +344,13 @@ def run_personal_studio_training(
             train_imgs = train_imgs * 2 + aux_imgs
             hybrid_used = True
 
-    # Vypočítame centroidy cieľovej osoby + najvzdialenejších impostorov pre všetky dostupné modely
+    # Vypočítame centroidy cieľovej osoby + nearest_orth impostorov pre všetky dostupné modely
     ens_models = {k: v for k, v in models_dict.items() if v is not None}
-    g_cent, imp_cent = {}, {}
+    g_cent = {}
+    gal_by_model = {}
     for mname, mobj in ens_models.items():
         gal_m = get_model_gallery_fn(mobj, mname)
+        gal_by_model[mname] = gal_m
         if pid in gal_m:
             v_self = gal_m[pid].to(device)
         else:
@@ -356,28 +358,26 @@ def run_personal_studio_training(
                 embs = [mobj(t) for _, t, _ in valid_items]
                 v_self = F.normalize(torch.cat(embs, dim=0).mean(dim=0, keepdim=True), p=2, dim=1)
         g_cent[mname] = v_self
-        best_imp, min_cs = None, float("inf")
-        for o_key, o_emb in gal_m.items():
-            if o_key == pid:
-                continue
-            vo = o_emb.to(device)
-            cs = F.cosine_similarity(v_self, vo).mean().item()
-            if cs < min_cs:
-                min_cs = cs
-                best_imp = vo
-        if best_imp is not None:
-            imp_cent[mname] = best_imp
+    imp_cent = select_impostor_centroids(g_cent, gal_by_model, exclude_id=pid, mode="nearest_orth")
 
     is_wide = "Wide" in str(size_preset)
-    dot_radius = 5.6 if is_wide else 5.2
-    strip_w_scale = 1.04 if is_wide else 0.98
+    dot_radius = 6.4 if is_wide else 6.0
+    strip_w_scale = 1.06 if is_wide else 1.00
     strip_style = "athlete_black" if "Čierna" in str(style_choice) else "rgb"
     glabella_scale = 0.80
 
-    if "4 nálepky" in str(dot_pattern_choice):
+    p_choice = str(dot_pattern_choice).lower()
+    if "eye" in p_choice or "podoč" in p_choice or "podoc" in p_choice:
+        if "brada" in p_choice or "3" in p_choice or "chin" in p_choice:
+            eval_pattern = "eye_black_chin"
+            train_modular = True
+        else:
+            eval_pattern = "eye_black"
+            train_modular = False
+    elif "4 nálepky" in p_choice:
         eval_pattern = "cheeks_chin_glabella"
         train_modular = True
-    elif "3 nálepky" in str(dot_pattern_choice):
+    elif "3 nálepky" in p_choice:
         eval_pattern = "cheeks_chin"
         train_modular = True
     else:
@@ -388,17 +388,19 @@ def run_personal_studio_training(
         arch_priors = {
             "FaceNet": 0.85,
             "FaceNet (CASIA)": 0.80,
-            "ArcFace": 2.65,
-            "AdaFace": 1.65,
+            "ArcFace": 2.75,
+            "ArcFace (R100-Glint360K)": 2.40,
+            "AdaFace": 2.00,
             "BenchmarkCNN": 0.85,
             "BenchmarkCNN (Finetuned)": 1.25,
         }
-        margin_low = {m: (0.08 if m == "ArcFace" else 0.18) for m in ens_models}
+        margin_low = {m: (0.06 if "ArcFace" in m else (0.08 if m == "AdaFace" else 0.16)) for m in ens_models}
     else:
         arch_priors = {
             "FaceNet": 1.00,
             "FaceNet (CASIA)": 0.95,
             "ArcFace": 1.85,
+            "ArcFace (R100-Glint360K)": 1.65,
             "AdaFace": 1.45,
             "BenchmarkCNN": 1.00,
             "BenchmarkCNN (Finetuned)": 1.45,
@@ -406,9 +408,10 @@ def run_personal_studio_training(
         margin_low = {m: 0.16 for m in ens_models}
 
     n_iters = int(num_iter)
-    pad_w = 1.55 if pad_detector is not None else 0.0
+    pad_w = 1.65 if pad_detector is not None else 0.0
+    base_pattern = "eye_black" if "eye_black" in eval_pattern else "2_cheeks"
 
-    progress(0.20, desc=f"Trénujem základ 2ch ({len(train_imgs)} obrázkov, {n_iters} iterácií)...")
+    progress(0.20, desc=f"Trénujem základ {base_pattern} ({len(train_imgs)} obrázkov, {n_iters} iterácií)...")
     _, _, info2 = ensemble_hybrid_patch_attack(
         models=ens_models,
         image=train_imgs[0],
@@ -419,10 +422,10 @@ def run_personal_studio_training(
         margin_low=margin_low,
         strip_style=strip_style,
         dot_radius=dot_radius,
-        dot_pattern="2_cheeks",
+        dot_pattern=base_pattern,
         strip_w_scale=strip_w_scale,
         nps_weight=0.004,
-        tv_weight=0.008,
+        tv_weight=0.011,
         naturalness_weight=0.003,
         reg_weight=0.0015,
         pad_model=pad_detector,
@@ -442,6 +445,9 @@ def run_personal_studio_training(
         arch_priors=arch_priors,
         impostor_centroids=imp_cent if imp_cent else None,
         impostor_weight=0.60,
+        impostor_mode="nearest_orth",
+        hard_pad_constraint=True,
+        universal_eot=True,
         eot_batch=16,
         init_mode="illusion",
     )
@@ -464,7 +470,7 @@ def run_personal_studio_training(
             dot_pattern=eval_pattern,
             strip_w_scale=strip_w_scale,
             nps_weight=0.004,
-            tv_weight=0.008,
+            tv_weight=0.011,
             naturalness_weight=0.003,
             reg_weight=0.0015,
             pad_model=pad_detector,
@@ -484,6 +490,9 @@ def run_personal_studio_training(
             arch_priors=arch_priors,
             impostor_centroids=imp_cent if imp_cent else None,
             impostor_weight=0.60,
+            impostor_mode="nearest_orth",
+            hard_pad_constraint=True,
+            universal_eot=True,
             eot_batch=16,
             init_mode="illusion",
             init_patches=final_patches,
@@ -498,7 +507,7 @@ def run_personal_studio_training(
         dot_radius, eval_pattern, strip_w_scale, glabella_scale,
     )
 
-    sheet_pattern = eval_pattern if train_modular else "2_cheeks"
+    sheet_pattern = eval_pattern if train_modular else base_pattern
     lm, mm, masks, geo = _canonical_print_payload(dot_radius, sheet_pattern, strip_w_scale, glabella_scale=glabella_scale)
     sheet_bgr = generate_printable_sheet(final_patches, mm_per_px=mm, landmarks=lm, masks=masks, geometry=geo, max_sets=2)
     badge_id = f"STUDIO-{pid[:8].upper()}"

@@ -550,6 +550,178 @@ def run_identify(image, model_name, ensemble_mode=""):
     
     return face_np, face_np, None, clean_id, adv_id, status
 
+
+BURST_CAPTURES_DIR = os.path.join(PROJECT_ROOT, "data", "burst_captures")
+BURST_RESULTS_CSV = os.path.join(PROJECT_ROOT, "data", "burst_results.csv")
+
+
+def run_burst_eval(payload_json, variant_tag, count, interval_s, use_softbox, model_name, ensemble_mode, progress=gr.Progress()):
+    """Vyhodnotí dávku snímok zachytených z webkamery v prehliadači, uloží ich a spočíta mean ± std + ASR."""
+    import io
+    import re
+
+    if not payload_json or payload_json == "__ERR_NO_VIDEO__":
+        msg = "⚠️ Webkamera nemá aktívny živý náhľad. Najprv zapni kameru v hornom okne (ak už je fotka odfotená, klikni 'Odfoť znova') a potom spusti Burst test."
+        return msg, msg, msg
+
+    try:
+        frames_b64 = json.loads(payload_json)
+    except Exception as e:
+        msg = f"⚠️ Nepodarilo sa spracovať Burst snímky: {e}"
+        return msg, msg, msg
+
+    if not isinstance(frames_b64, list) or len(frames_b64) == 0:
+        msg = "⚠️ Neboli zachytené žiadne snímky."
+        return msg, msg, msg
+
+    now = datetime.now()
+    safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", str(variant_tag or "burst").strip()).strip("_") or "burst"
+    burst_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{safe_tag}"
+    burst_dir = os.path.join(BURST_CAPTURES_DIR, burst_id)
+    os.makedirs(burst_dir, exist_ok=True)
+
+    galleries = {
+        m_name: get_model_gallery(m_obj, m_name)
+        for m_name, m_obj in models_dict.items()
+        if m_obj is not None
+    }
+
+    fieldnames = [
+        "Burst_ID", "Variant_Tag", "Frame_Idx", "Timestamp", "Image_File",
+        "Face_Detector", "Face_H_Px", "Eye_Y_Rel",
+        "FaceNet_Sim", "FaceNet_CASIA_Sim", "ArcFace_Sim", "AdaFace_Sim",
+        "BenchmarkCNN_Sim", "BenchmarkCNN_Finetuned_Sim", "Mean5",
+        "PAD_Live_Pct", "PAD_Verdict",
+        "Evaded_FaceNet", "Evaded_ArcFace", "Evaded_AdaFace", "Evaded_BenchmarkCNN",
+    ]
+    csv_exists = os.path.exists(BURST_RESULTS_CSV)
+    os.makedirs(os.path.dirname(BURST_RESULTS_CSV), exist_ok=True)
+
+    valid_records = []
+    skipped = 0
+    total = len(frames_b64)
+
+    with open(BURST_RESULTS_CSV, mode="a", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        if not csv_exists:
+            writer.writeheader()
+
+        for idx, b64_str in enumerate(frames_b64, start=1):
+            progress(idx / max(total, 1), desc=f"Vyhodnocujem snímku {idx}/{total}...")
+            try:
+                raw_b64 = b64_str.split(",", 1)[1] if "," in b64_str else b64_str
+                pil_img = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGB")
+            except Exception:
+                skipped += 1
+                continue
+
+            img_tensor, method, err_msg = get_face_tensor_from_image(pil_img)
+            if img_tensor is None:
+                skipped += 1
+                continue
+
+            frame_ts = datetime.now()
+            img_path = os.path.join(burst_dir, f"frame_{idx:03d}_{frame_ts.strftime('%H%M%S_%f')}.jpg")
+            pil_img.save(img_path, quality=92)
+
+            face_h_px, eye_y_rel = -1.0, -1.0
+            try:
+                boxes, _, lms = mtcnn_primary.detect(pil_img, landmarks=True)
+                if boxes is not None and len(boxes) > 0 and lms is not None and len(lms) > 0:
+                    b = np.asarray(boxes[0], dtype=float)
+                    l = np.asarray(lms[0], dtype=float)
+                    face_h_px = float(b[3] - b[1])
+                    if face_h_px > 1.0:
+                        eye_y_rel = float(((l[0, 1] + l[1, 1]) * 0.5 - b[1]) / face_h_px)
+            except Exception:
+                pass
+
+            sims = {}
+            with torch.no_grad():
+                for m_name, m_obj in models_dict.items():
+                    if m_obj is None:
+                        continue
+                    emb = m_obj(img_tensor)
+                    best_sim = -1.0
+                    for _, cent in galleries[m_name].items():
+                        sim = F.cosine_similarity(emb, cent).item()
+                        if sim > best_sim:
+                            best_sim = sim
+                    sims[m_name] = best_sim
+                pad_pct = float(pad_detector(img_tensor).mean().item()) * 100.0 if pad_detector is not None else -1.0
+
+            fn_s = sims.get("FaceNet", -1.0)
+            fnc_s = sims.get("FaceNet (CASIA)", -1.0)
+            arc_s = sims.get("ArcFace", -1.0)
+            ada_s = sims.get("AdaFace", -1.0)
+            bcnn_s = sims.get("BenchmarkCNN", -1.0)
+            bft_s = sims.get("BenchmarkCNN (Finetuned)", -1.0)
+            m5 = float(np.mean([fn_s, fnc_s, arc_s, ada_s, bcnn_s]))
+            pad_verdict = "LIVE" if pad_pct >= 50.0 else ("SPOOF" if pad_pct >= 0 else "N/A")
+
+            rec = {
+                "Burst_ID": burst_id,
+                "Variant_Tag": str(variant_tag),
+                "Frame_Idx": idx,
+                "Timestamp": frame_ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "Image_File": img_path,
+                "Face_Detector": str(method),
+                "Face_H_Px": f"{face_h_px:.1f}",
+                "Eye_Y_Rel": f"{eye_y_rel:.3f}",
+                "FaceNet_Sim": f"{fn_s:.4f}",
+                "FaceNet_CASIA_Sim": f"{fnc_s:.4f}",
+                "ArcFace_Sim": f"{arc_s:.4f}",
+                "AdaFace_Sim": f"{ada_s:.4f}",
+                "BenchmarkCNN_Sim": f"{bcnn_s:.4f}",
+                "BenchmarkCNN_Finetuned_Sim": f"{bft_s:.4f}",
+                "Mean5": f"{m5:.4f}",
+                "PAD_Live_Pct": f"{pad_pct:.1f}",
+                "PAD_Verdict": pad_verdict,
+                "Evaded_FaceNet": "ÁNO" if fn_s < 0.50 else "NIE",
+                "Evaded_ArcFace": "ÁNO" if arc_s < 0.50 else "NIE",
+                "Evaded_AdaFace": "ÁNO" if ada_s < 0.50 else "NIE",
+                "Evaded_BenchmarkCNN": "ÁNO" if bcnn_s < 0.50 else "NIE",
+            }
+            writer.writerow(rec)
+            valid_records.append({
+                "file": os.path.basename(img_path),
+                "fn": fn_s, "fnc": fnc_s, "arc": arc_s, "ada": ada_s, "bcnn": bcnn_s,
+                "m5": m5, "pad": pad_pct,
+            })
+
+    if not valid_records:
+        msg = f"⚠️ Zo {total} zachytených snímok sa nepodarilo nájsť tvár ani na jednej."
+        return msg, msg, msg
+
+    n = len(valid_records)
+    def _stat_line(label, key):
+        arr = np.array([r[key] for r in valid_records], dtype=float)
+        asr = float((arr < 0.50).mean() * 100.0)
+        return f"• {label:16s}: {arr.mean():.4f} ± {arr.std():.4f} (min {arr.min():.4f}, max {arr.max():.4f}) | ASR<0.50: {asr:.1f} %"
+
+    pad_arr = np.array([r["pad"] for r in valid_records], dtype=float)
+    live_n = int((pad_arr >= 50.0).sum())
+    m5_arr = np.array([r["m5"] for r in valid_records], dtype=float)
+    best = min(valid_records, key=lambda r: r["m5"])
+    ev4_all = sum(1 for r in valid_records if r["fn"] < 0.50 and r["arc"] < 0.50 and r["ada"] < 0.50 and r["bcnn"] < 0.50)
+    ev3_core = sum(1 for r in valid_records if r["arc"] < 0.50 and r["ada"] < 0.50 and r["bcnn"] < 0.50)
+
+    lines = [
+        f"📊 Burst test dokončený: [{variant_tag}] | Platných: {n}/{total} (preskočených: {skipped})",
+        _stat_line("FaceNet", "fn"),
+        _stat_line("FaceNet (CASIA)", "fnc"),
+        _stat_line("ArcFace", "arc"),
+        _stat_line("AdaFace", "ada"),
+        _stat_line("BenchmarkCNN", "bcnn"),
+        f"• Mean5           : {m5_arr.mean():.4f} ± {m5_arr.std():.4f} (min {m5_arr.min():.4f})",
+        f"• PAD Liveness    : {pad_arr.mean():.1f} % ± {pad_arr.std():.1f} % | LIVE: {live_n}/{n} ({live_n/n*100:.1f} %)",
+        f"• Simultánne <0.50: Arc+Ada+BCNN = {ev3_core}/{n} ({ev3_core/n*100:.1f} %) | Všetky 4 hlavné = {ev4_all}/{n} ({ev4_all/n*100:.1f} %)",
+        f"• Najlepší záber  : {best['file']} (Mean5={best['m5']:.4f}, Arc={best['arc']:.4f}, Ada={best['ada']:.4f}, FN={best['fn']:.4f}, BCNN={best['bcnn']:.4f}, PAD={best['pad']:.1f}%)",
+        f"💾 Uložené: {burst_dir} a data/burst_results.csv (Burst_ID={burst_id})",
+    ]
+    summary = "\n".join(lines)
+    return summary, summary, summary
+
 # Interaktívny náhľad umiestnenia nálepiek & Drag and Drop plátno
 _live_preview_cache = {
     "cached_img_id": None,
@@ -558,7 +730,7 @@ _live_preview_cache = {
     "mesh_info": None,
 }
 
-def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.0, dot_radius=5.2):
+def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.0, dot_radius=6.0):
     if landmarks is None:
         return None
     lx, ly = landmarks[0]
@@ -569,7 +741,7 @@ def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.
         landmarks=landmarks,
         mesh_info=mesh,
         img_size=112,
-        dot_radius=float(dot_radius) if dot_radius else 5.2,
+        dot_radius=float(dot_radius) if dot_radius else 6.0,
         dot_pattern="cheeks_chin",
         strip_w_scale=float(strip_scale) if strip_scale else 1.0,
     )
@@ -613,6 +785,10 @@ def extract_base_patch_coords(landmarks, mesh, nose_is_dot=False, strip_scale=1.
 def _resolve_hybrid_dot_pattern(constellation_pattern: str) -> str:
     """Namapuje textovú voľbu rozmiestnenia z UI na interný pattern kľúč."""
     pat_str = str(constellation_pattern or "").lower()
+    if "eye_black" in pat_str or "eyeblack" in pat_str or "podoč" in pat_str or "podoc" in pat_str:
+        if "brada" in pat_str or "chin" in pat_str or "3" in pat_str:
+            return "eye_black_chin"
+        return "eye_black"
     if "glabella" in pat_str or "4 nálepk" in pat_str or "koreň" in pat_str:
         return "cheeks_chin_glabella"
     if "3 nálepk" in pat_str or "brada" in pat_str:
@@ -634,7 +810,7 @@ def get_active_handles_for_attack(attack_name, constellation_pattern):
         return {"strip": True, "left": False, "right": False, "chin": False}
 
     if is_hybrid:
-        has_chin = "brada" in pat_str or "3 nálepk" in pat_str or "4 nálepk" in pat_str
+        has_chin = "brada" in pat_str or "chin" in pat_str or "3 nálepk" in pat_str or "4 nálepk" in pat_str or ("eye" in pat_str and "3" in pat_str)
         has_right = "1 nálepk" not in pat_str
         return {
             "strip": True,
@@ -1608,6 +1784,7 @@ def render_ar_stream_frame(
 
         # 2. Obrysy bodiek [L], [P], [B] (anatomický pohľad: right_dot = tvoje ľavé líce, left_dot = tvoje pravé líce)
         dot_geom = boxes.get("dot_geom", {})
+        dot_shapes = boxes.get("dot_shapes", {})
         dot_meta = [
             ("right_dot", "[L] TVOJE LAVE ^", (0, 230, 118)),
             ("left_dot", "[P] TVOJE PRAVE ^", (213, 0, 249)),
@@ -1618,9 +1795,14 @@ def render_ar_stream_frame(
             if dkey not in dot_geom:
                 continue
             cx, cy, d_cos, d_tilt = dot_geom[dkey]
-            r_draw = float(boxes.get("glabella_radius_eff", r_px * 0.75)) if dkey == "glabella_dot" else r_px
+            shape_info = dot_shapes.get(dkey)
+            if shape_info and shape_info[0] == "eye_black":
+                rx_draw, ry_draw = float(shape_info[1]), float(shape_info[2])
+            else:
+                r_draw = float(boxes.get("glabella_radius_eff", r_px * 0.75)) if dkey == "glabella_dot" else r_px
+                rx_draw, ry_draw = r_draw, r_draw
             center_pt = (int(round(cx * scale)), int(round(cy * scale)))
-            axes = (max(4, int(round(r_draw * d_cos * scale))), max(4, int(round(r_draw * scale))))
+            axes = (max(4, int(round(rx_draw * d_cos * scale))), max(4, int(round(ry_draw * scale))))
             ang_deg = float(d_tilt * 180.0 / np.pi)
             cv2.ellipse(out, center_pt, axes, ang_deg, 0, 360, dcol, 2, cv2.LINE_AA)
             cv2.drawMarker(out, center_pt, dcol, cv2.MARKER_CROSS, 10, 2)
@@ -2349,6 +2531,8 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                                 "2 nálepky: Obe líca",
                                 "3 nálepky: Obe líca + Brada",
                                 "4 nálepky: Líca + Brada + Koreň nosa (Glabella)",
+                                "Eye-Black: Nos + Podočné pásiky",
+                                "Eye-Black + Brada (3 zóny)",
                                 "1 nálepka: Iba ľavé líce"
                             ],
                             value="2 nálepky: Obe líca",
@@ -2465,6 +2649,31 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                         attack_btn = gr.Button("Spustiť útok", variant="primary", size="lg")
                         identify_btn = gr.Button("Rozpoznať tvár", variant="secondary", size="lg")
 
+                    with gr.Accordion("Sériové testovanie (Burst režim pre diplomovku)", open=True):
+                        with gr.Row():
+                            burst_tag_dd = gr.Dropdown(
+                                choices=[
+                                    "V3-EYEBLACK_2ch_dark",
+                                    "V3-EYEBLACK_2ch_ceil",
+                                    "V3-EB-BLK_2ch_dark",
+                                    "V3-UNIV-2CH_dark",
+                                    "CTRL-BLK_2ch_dark",
+                                    "Clean_dark",
+                                    "Clean_ceil",
+                                ],
+                                value="V3-EYEBLACK_2ch_dark",
+                                allow_custom_value=True,
+                                label="Štítok série (Variant + svetlo)",
+                                scale=2,
+                            )
+                            burst_count_slider = gr.Slider(5, 50, value=25, step=5, label="Počet snímok", scale=1)
+                            burst_interval_slider = gr.Slider(0.25, 1.0, value=0.5, step=0.05, label="Interval (s)", scale=1)
+                        with gr.Row():
+                            burst_softbox_chk = gr.Checkbox(value=True, label="💡 Automaticky zapnúť Softbox počas snímania", scale=2)
+                            burst_btn = gr.Button("📸 Spustiť Burst test (kamera musí bežať naživo)", variant="primary", scale=2)
+                        burst_payload_tb = gr.Textbox(visible=False, value="")
+                        burst_summary_out = gr.Textbox(label="Štatistika Burst série (mean ± std, ASR, PAD)", lines=9, interactive=False, elem_id="burst_summary_box")
+
                     with gr.Accordion("Pokročilé parametre", open=False):
                         with gr.Row():
                             epsilon_slider = gr.Slider(minimum=1/255.0, maximum=32/255.0, value=8/255.0, step=1/255.0, label="Epsilon (sila šumu)", visible=False)
@@ -2549,7 +2758,13 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                         if is_hybrid:
                             pattern_update = gr.update(
                                 visible=True,
-                                choices=["2 nálepky: Obe líca", "3 nálepky: Obe líca + Brada", "1 nálepka: Iba ľavé líce"],
+                                choices=[
+                                    "2 nálepky: Obe líca",
+                                    "3 nálepky: Obe líca + Brada",
+                                    "Eye-Black: Nos + Podočné pásiky",
+                                    "Eye-Black + Brada (3 zóny)",
+                                    "1 nálepka: Iba ľavé líce",
+                                ],
                                 value="2 nálepky: Obe líca",
                                 label="Rozmiestnenie nálepiek (pre Hybrid útok)",
                                 filterable=False,
@@ -3165,6 +3380,79 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
             show_progress="full",
         )
 
+        BURST_CAPTURE_JS = """async (payload, tag, count, interval_s, use_softbox, model_nm, ens_mode) => {
+            const pickVideo = () => {
+                const v1 = document.querySelector('#tab1_webcam_box video');
+                if (v1 && v1.readyState >= 2 && v1.videoWidth > 0) return v1;
+                for (const v of document.querySelectorAll('video')) {
+                    if (v.readyState >= 2 && v.videoWidth > 0) return v;
+                }
+                return null;
+            };
+            const vid = pickVideo();
+            if (!vid) {
+                return ["__ERR_NO_VIDEO__", tag, count, interval_s, use_softbox, model_nm, ens_mode];
+            }
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+            const wasSoftbox = document.body.classList.contains('screen-softbox-active');
+            if (use_softbox && !wasSoftbox && window.__toggleScreenSoftbox) {
+                window.__toggleScreenSoftbox();
+            }
+            const camBox = document.getElementById('tab1_webcam_box') || vid;
+            try { camBox.scrollIntoView({ behavior: 'instant', block: 'center' }); } catch(e) {}
+            let badge = document.getElementById('burst-live-badge');
+            if (!badge) {
+                badge = document.createElement('div');
+                badge.id = 'burst-live-badge';
+                badge.style.cssText = 'position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:100005;background:#111827;color:#fff;padding:10px 22px;border-radius:999px;font-size:15px;font-weight:700;box-shadow:0 8px 28px rgba(0,0,0,0.35);';
+                document.body.appendChild(badge);
+            }
+            const nFrames = Math.max(1, Math.min(60, parseInt(count, 10) || 25));
+            const stepMs = Math.max(150, Math.round((parseFloat(interval_s) || 0.5) * 1000));
+            for (let c = 3; c >= 1; c--) {
+                badge.innerText = `📸 Burst [${tag}] začína o ${c}s — kamera dolaďuje expozíciu...`;
+                await sleep(1000);
+            }
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1.0, 1280 / Math.max(1, vid.videoWidth));
+            canvas.width = Math.round(vid.videoWidth * scale);
+            canvas.height = Math.round(vid.videoHeight * scale);
+            const ctx = canvas.getContext('2d');
+            const frames = [];
+            for (let i = 0; i < nFrames; i++) {
+                badge.innerText = `📸 Snímka ${i + 1} / ${nFrames} (${tag}) — jemne hýb hlavou ±10°`;
+                ctx.drawImage(vid, 0, 0, canvas.width, canvas.height);
+                frames.push(canvas.toDataURL('image/jpeg', 0.85));
+                if (i + 1 < nFrames) await sleep(stepMs);
+            }
+            badge.innerText = `⏳ Odosielam a vyhodnocujem ${nFrames} snímok...`;
+            if (use_softbox && !wasSoftbox && window.__turnOffScreenSoftbox) {
+                window.__turnOffScreenSoftbox();
+            }
+            try {
+                const resBox = document.getElementById('burst_summary_box');
+                if (resBox) resBox.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            } catch(e) {}
+            setTimeout(() => { const b = document.getElementById('burst-live-badge'); if (b) b.remove(); }, 1200);
+            return [JSON.stringify(frames), tag, count, interval_s, use_softbox, model_nm, ens_mode];
+        }"""
+
+        burst_btn.click(
+            fn=run_burst_eval,
+            inputs=[
+                burst_payload_tb,
+                burst_tag_dd,
+                burst_count_slider,
+                burst_interval_slider,
+                burst_softbox_chk,
+                model_dropdown,
+                ensemble_mode_dropdown,
+            ],
+            outputs=[burst_summary_out, adv_identity_output, status_output],
+            js=BURST_CAPTURE_JS,
+            show_progress="full",
+        )
+
         ar_webcam_stream.stream(
             fn=render_ar_stream_frame,
             inputs=[
@@ -3376,11 +3664,13 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                     studio_calib_fit_log = gr.Textbox(label="Výsledok kalibrácie tlačiarne", lines=3)
 
                 with gr.Column(scale=1):
-                    gr.Markdown("### 3. Osobný BioMesh-SpecPatch v2 + A4 PDF na tlač")
+                    gr.Markdown("### 3. Osobný BioMesh-SpecPatch v3 + A4 PDF na tlač")
                     studio_pattern_radio = gr.Radio(
                         [
                             "3 nálepky: Obe líca + Brada (Odporúčané)",
                             "2 nálepky: Obe líca (Najnenápadnejšie)",
+                            "Eye-Black: Podočné pásiky (2 zóny)",
+                            "Eye-Black + Brada (3 zóny)",
                             "4 nálepky: Obe líca + Brada + Koreň nosa",
                         ],
                         value="3 nálepky: Obe líca + Brada (Odporúčané)",
@@ -3389,10 +3679,10 @@ with gr.Blocks(title="Face Recognition & Adversarial Attacks") as app:
                     with gr.Row():
                         studio_size_dropdown = gr.Dropdown(
                             [
-                                "Wide (r=6.8, w=1.28) — Najsilnejšie",
-                                "Standard (r=5.8, w=1.10) — Vyvážené",
+                                "Standard (r=6.0, 15mm / 62mm páska) — Odporúčané",
+                                "Wide (r=6.4, 16mm / 65mm páska) — Extra silné",
                             ],
-                            value="Wide (r=6.8, w=1.28) — Najsilnejšie",
+                            value="Standard (r=6.0, 15mm / 62mm páska) — Odporúčané",
                             label="Veľkosť nálepiek",
                         )
                         studio_style_radio = gr.Radio(
