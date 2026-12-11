@@ -190,6 +190,66 @@ class ArcFaceWrapper(FaceModelWrapper):
         ], dim=1)
         return out, raw
 
+class ArcFaceR100Wrapper(FaceModelWrapper):
+    """
+    Wrapper pre druhý ArcFace model (iResNet100 natrénovaný na Glint360K / MS1MV3).
+    Slúži ako nezávislý ArcFace surrogate pre silnejší medzimodelový a black-box transfer.
+    """
+    def __init__(self, model_path="models/checkpoints/arcface_r100_glint360k.pth", device="cpu", bgr_input: bool = False):
+        super().__init__()
+        from models.iresnet import iresnet100
+
+        self.bgr_input = bool(bgr_input)
+        self.model = iresnet100(num_features=512)
+        if not os.path.exists(model_path):
+            candidate = os.path.join(os.path.dirname(__file__), "checkpoints", os.path.basename(model_path))
+            if os.path.exists(candidate):
+                model_path = candidate
+        if os.path.exists(model_path):
+            checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+            state_dict = checkpoint.get("state_dict", checkpoint.get("model_state_dict", checkpoint))
+            cleaned = {}
+            for k, v in state_dict.items():
+                nk = k
+                for pref in ("module.", "backbone.", "model."):
+                    if nk.startswith(pref):
+                        nk = nk[len(pref):]
+                cleaned[nk] = v.float() if torch.is_tensor(v) else v
+            missing, unexpected = self.model.load_state_dict(cleaned, strict=False)
+            if missing or unexpected:
+                print(f"⚠️ ArcFace-R100 load_state_dict: missing={len(missing)}, unexpected={len(unexpected)}")
+            else:
+                print(f"✅ ArcFace-R100: Váhy úspešne načítané z {model_path}")
+        else:
+            print(f"⚠️ Upozornenie: ArcFace-R100 váhy nenájdené na '{model_path}'.")
+
+        self.model = self.model.float().to(device)
+        self.model.eval()
+        self.model.requires_grad_(False)
+
+    def forward(self, x, return_raw: bool = False):
+        x = x.to(next(self.model.parameters()).device).float()
+        if self.bgr_input:
+            x = x[:, [2, 1, 0], :, :]
+        if not return_raw:
+            emb = self.model(x)
+            return F.normalize(emb, p=2, dim=1)
+        m = self.model
+        h = m.prelu(m.bn1(m.conv1(x)))
+        f1 = m.layer1(h)
+        f2 = m.layer2(f1)
+        f3 = m.layer3(f2)
+        f4 = m.layer4(f3)
+        emb = m.features(m.fc(m.dropout(torch.flatten(m.bn2(f4), 1))))
+        out = F.normalize(emb, p=2, dim=1)
+        raw = torch.cat([
+            0.35 * _pool_stage(f2, 2),
+            0.55 * _pool_stage(f3, 2),
+            0.80 * _pool_stage(f4, 2),
+            1.00 * out,
+        ], dim=1)
+        return out, raw
+
 class AdaFaceWrapper(FaceModelWrapper):
     """
     Wrapper pre model AdaFace.

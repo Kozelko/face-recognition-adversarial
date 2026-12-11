@@ -556,13 +556,13 @@ def compute_nasal_strip_placement(
     has_bridge = pts is not None and len(pts) > 197
 
     ipd_scale = max(0.35, float(eye_dist) / 43.2)
-    # Fyzikálne kalibrované kompaktné rozmery pásky Breathe Right premietnuté na 3D nos tváre:
-    min_w = 19.0 * ipd_scale
-    max_w = 24.5 * ipd_scale
-    w_scale_eff = float(np.clip(float(width_scale), 0.90, 1.05))
+    # Fyzikálne kalibrované realistické rozmery pásky Breathe Right (62 mm) premietnuté na 3D nos tváre:
+    min_w = 19.5 * ipd_scale
+    max_w = 26.5 * ipd_scale
+    w_scale_eff = float(np.clip(float(width_scale), 0.90, 1.12))
 
     # Anatomické sedlo pásky – posadené nižšie nad chrbát/supratip (0.45*195 + 0.10*197 + 0.45*5),
-    # aby krídelká sedeli v bezpečnej alárnej zóne nosa bez presahu do líc:
+    # aby krídelká sedeli v bezpečnej alárnej zóne nosa bez trčania do vzduchu:
     if has_bridge:
         p197 = pts[197] if len(pts) > 197 else pts[195]
         cx = float(0.45 * pts[195][0] + 0.10 * p197[0] + 0.45 * pts[5][0])
@@ -592,15 +592,15 @@ def compute_nasal_strip_placement(
         dx_alar_l = max(3.0 * ipd_scale, abs((cx - float(alar_l[0])) * ca_n + (cy - float(alar_l[1])) * sa_n))
         dx_alar_r = max(3.0 * ipd_scale, abs((float(alar_r[0]) - cx) * ca_n + (float(alar_r[1]) - cy) * sa_n))
         alar_span = dx_alar_l + dx_alar_r
-        # Presne proporcionálne k nosu: páska nikdy nepresahuje vonkajší okraj nosových krídel
-        base_w = alar_span * min(1.00, w_scale_eff)
+        # Presne proporcionálne k nosu (62 mm páska obopína alárne krídla v 3D):
+        base_w = alar_span * min(1.06, w_scale_eff)
     else:
         nose_angle = None
-        base_w = max(min_w, min(max_w, eye_dist * 0.54)) * w_scale_eff
+        base_w = max(min_w, min(max_w, eye_dist * 0.56)) * w_scale_eff
 
-    # Anatomický pomer výšky pásky Breathe Right:
-    base_hc = base_w * 0.34
-    base_hw = base_w * 0.43
+    # Anatomický pomer výšky pásky Breathe Right (14.5 / 20.5 mm):
+    base_hc = base_w * 0.36
+    base_hw = base_w * 0.45
 
     eff_w, eff_hc, eff_hw, strip_angle, eff_yaw, arch_f = compute_strip_3d_adaptation(
         pts, cx, cy, base_w, base_hc, base_hw, roll, yaw, nose_angle=nose_angle

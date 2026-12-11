@@ -22,15 +22,17 @@ from attacks.constellation_patch import extract_landmarks, create_elliptical_pat
 from attacks.nasal_strip_patch import create_nasal_strip_mask, compute_nasal_strip_placement, rasterize_barycentric_nasal_strip_mesh
 
 
-# --- Reálne rozmery Breathe Right pásky (mm) ---
+# --- Reálne rozmery Breathe Right pásky a nálepiek (mm) ---
 # Plochá páska sa na nos ovine (konce obídu krídla dozadu), preto je jej PREMIETNUTÁ
 # šírka na tvári len ~60 % dĺžky – presne to kreslí create_nasal_strip_mask()
-# (base_hc = 13/58, base_hw = 20/58 šírky). Tlačový hárok kreslí pásku 1:1 v týchto
-# reálnych rozmeroch, takže vytlačený papierik sedí na reálnu Breathe Right.
-STRIP_LEN_MM = 55.0      # celková dĺžka pásky
-STRIP_WAIST_MM = 13.5    # výška v strede (štíhly pružinový pás)
-STRIP_WINGS_MM = 18.5    # výška na koncoch (oblé krídelká)
-DOT_DIAM_MM = 12.5       # priemer okrúhlych nálepiek
+# (base_hc = 14.5/62, base_hw = 20.5/62 šírky). Tlačový hárok kreslí pásku 1:1 v týchto
+# reálnych rozmeroch, takže vytlačený papierik sedí na reálnu Breathe Right (Regular/Large 62 mm).
+STRIP_LEN_MM = 62.0      # celková dĺžka pásky
+STRIP_WAIST_MM = 14.5    # výška v strede (pružinový pás)
+STRIP_WINGS_MM = 20.5    # výška na koncoch (oblé krídelká)
+DOT_DIAM_MM = 15.0       # priemer okrúhlych nálepiek
+EYE_BLACK_LEN_MM = 25.0  # šírka podočného športového pásika (eye-black)
+EYE_BLACK_H_MM = 9.5     # výška podočného športového pásika (eye-black)
 
 # --- Vysoko rozlíšené textúrové buffery (aby 300 DPI vzor nebol "kockatý") ---
 TEX_STRIP_SIZE = (96, 256)   # (H, W) textúra nosnej pásky
@@ -271,10 +273,12 @@ def _warp_flat_dot_to_box(
     dot_geom_tuple: tuple,
     r_dot: float,
     device: torch.device,
+    rx_dot: float | None = None,
+    ry_dot: float | None = None,
 ) -> torch.Tensor:
     """
-    3D perspektívne skrátenie (foreshortening) plochej kruhovej nálepky (96x96) na naklonené
-    líce/bradu pomocou symetrického tenzora M^{-1} (orientácia „HORE“ ostáva nahor k očiam).
+    3D perspektívne skrátenie (foreshortening) plochej kruhovej alebo podočnej (eye-black) nálepky
+    (96x96) na naklonené líce/bradu pomocou symetrického tenzora M^{-1}.
     """
     y1, y2, x1, x2 = box
     bh, bw = max(1, y2 - y1), max(1, x2 - x1)
@@ -295,9 +299,14 @@ def _warp_flat_dot_to_box(
     vx, vy = -math.sin(tilt_d), math.cos(tilt_d)
     du = (dx * ux + dy * uy) / cos_d
     dv = dx * vx + dy * vy
-    r_eff = max(1.0, float(r_dot))
-    u_dot = (du * ux + dv * vx) / r_eff
-    v_dot = (du * uy + dv * vy) / r_eff
+    if rx_dot is not None and ry_dot is not None:
+        # Podočný športový pásik: orientácia pozdĺž lícnej kosti (`HORE` kolmo na pásik)
+        u_dot = du / max(1.0, float(rx_dot))
+        v_dot = dv / max(1.0, float(ry_dot))
+    else:
+        r_eff = max(1.0, float(r_dot))
+        u_dot = (du * ux + dv * vx) / r_eff
+        v_dot = (du * uy + dv * vy) / r_eff
 
     grid = torch.stack([u_dot, v_dot], dim=-1).unsqueeze(0)
     if albedo_hr.shape[0] > 1:
@@ -339,7 +348,8 @@ def _build_canvas(image, region_specs, gain_full, relief_full, blend, boxes: dic
     device = image.device
     strip_geom = (boxes or {}).get("strip_geom")
     dot_geom_map = (boxes or {}).get("dot_geom") or {}
-    r_dot_eff = float((boxes or {}).get("dot_radius_eff", 4.6))
+    dot_shapes = (boxes or {}).get("dot_shapes") or {}
+    r_dot_eff = float((boxes or {}).get("dot_radius_eff", 6.0))
 
     for key, (texture, box, tex_size) in region_specs.items():
         y1, y2, x1, x2 = box
@@ -349,7 +359,14 @@ def _build_canvas(image, region_specs, gain_full, relief_full, blend, boxes: dic
             albedo_box = _warp_flat_strip_to_box(albedo_hr, box, strip_geom, device)
         elif key in dot_geom_map:
             r_box_eff = float((boxes or {}).get("glabella_radius_eff", r_dot_eff * 0.75)) if key == "glabella_dot" else r_dot_eff
-            albedo_box = _warp_flat_dot_to_box(albedo_hr, box, dot_geom_map[key], r_box_eff, device)
+            shape_info = dot_shapes.get(key)
+            if shape_info and shape_info[0] == "eye_black":
+                albedo_box = _warp_flat_dot_to_box(
+                    albedo_hr, box, dot_geom_map[key], r_box_eff, device,
+                    rx_dot=float(shape_info[1]), ry_dot=float(shape_info[2]),
+                )
+            else:
+                albedo_box = _warp_flat_dot_to_box(albedo_hr, box, dot_geom_map[key], r_box_eff, device)
         else:
             albedo_box = F.interpolate(albedo_hr, size=(y2 - y1, x2 - x1), mode="bilinear", align_corners=False, antialias=True)
 
@@ -564,20 +581,24 @@ def _homography_from_corners(corners, device) -> torch.Tensor:
     return torch.tensor([[a, b_, c_], [d_, e_, f_], [g, h_p, 1.0]], dtype=torch.float32, device=device)
 
 
-def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
+def _eot_grid(b: int, h: int, w: int, device, strong_jitter: bool = False) -> torch.Tensor:
     """
     EoT geometria print -> kamera -> align (výstup v [-1, 1] pre F.grid_sample):
       * perspektívna homografia z náhodných rohových offsetov (+-3.5 %),
       * centrovaná rotácia +-8 deg, translácia +-3 %, škála 0.92-1.08 okolo stredu tváre (0, 0),
-      * jemný crop/alignment jitter celej tváre (+-2 px, +-2 deg, škála 0.97-1.03).
+      * crop/alignment jitter celej tváre (+-2 px štandard, alebo +-3 px / +-3 deg pri strong_jitter).
     """
     ys = torch.linspace(-1.0, 1.0, h, device=device)
     xs = torch.linspace(-1.0, 1.0, w, device=device)
     yy, xx = torch.meshgrid(ys, xs, indexing="ij")
     uv01 = torch.stack([(xx + 1.0) * 0.5, (yy + 1.0) * 0.5, torch.ones_like(xx)], dim=-1)
+    p_lim = 0.055 if strong_jitter else 0.05
+    j_px_lim = 2.4 if strong_jitter else 2.0
+    j_ang_lim = 2.4 if strong_jitter else 2.0
+    j_sc_lo, j_sc_hi = (0.96, 1.04) if strong_jitter else (0.97, 1.03)
     grids = []
     for _ in range(b):
-        p_tilt = np.random.uniform(-0.05, 0.05)
+        p_tilt = np.random.uniform(-p_lim, p_lim)
         base_corners = [
             (0.0 - p_tilt, 0.0),
             (1.0 + p_tilt, 0.0),
@@ -604,9 +625,9 @@ def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
             [0.0, 0.0, 1.0],
         ], dtype=torch.float32, device=device)
 
-        jpx = 2.0 / 56.0
-        jang = np.random.uniform(-2.0, 2.0) * math.pi / 180.0
-        jsc = np.random.uniform(0.97, 1.03)
+        jpx = j_px_lim / 56.0
+        jang = np.random.uniform(-j_ang_lim, j_ang_lim) * math.pi / 180.0
+        jsc = np.random.uniform(j_sc_lo, j_sc_hi)
         jx, jy = np.random.uniform(-jpx, jpx), np.random.uniform(-jpx, jpx)
         jit = torch.tensor([
             [jsc * math.cos(jang), -jsc * math.sin(jang), jx],
@@ -620,16 +641,19 @@ def _eot_grid(b: int, h: int, w: int, device) -> torch.Tensor:
     return torch.stack(grids, dim=0)
 
 
-def _patch_placement_jitter(canvas_r: torch.Tensor, mask_r: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Simuluje reálnu nepresnosť ručného nalepenia a vertikálneho posunu mostíka pri náklone hlavy (+-1.2 x, +-1.6 px y, +-2.5 deg)."""
+def _patch_placement_jitter(canvas_r: torch.Tensor, mask_r: torch.Tensor, strong_jitter: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Simuluje reálnu nepresnosť ručného nalepenia a vertikálneho posunu mostíka pri náklone hlavy."""
     b, _, h, w = canvas_r.shape
     device = canvas_r.device
+    ang_lim = 2.8 if strong_jitter else 2.5
+    tx_lim = 1.35 if strong_jitter else 1.2
+    ty_lim = 1.75 if strong_jitter else 1.6
     thetas = []
     for _ in range(b):
-        ang = np.random.uniform(-2.5, 2.5) * math.pi / 180.0
-        sc = np.random.uniform(0.96, 1.04)
-        tx = np.random.uniform(-1.2, 1.2) / (w * 0.5)
-        ty = np.random.uniform(-1.6, 1.6) / (h * 0.5)
+        ang = np.random.uniform(-ang_lim, ang_lim) * math.pi / 180.0
+        sc = np.random.uniform(0.96, 1.04) if strong_jitter else np.random.uniform(0.96, 1.04)
+        tx = np.random.uniform(-tx_lim, tx_lim) / (w * 0.5)
+        ty = np.random.uniform(-ty_lim, ty_lim) / (h * 0.5)
         thetas.append([
             [sc * math.cos(ang), -sc * math.sin(ang), tx],
             [sc * math.sin(ang), sc * math.cos(ang), ty],
@@ -692,11 +716,10 @@ def printer_inkjet_forward(canvas: torch.Tensor) -> torch.Tensor:
     return torch.clamp((1.0 - alpha) * canvas + alpha * mapped, -1.0, 1.0)
 
 
-def _camera_pipeline(x: torch.Tensor) -> torch.Tensor:
+def _camera_pipeline(x: torch.Tensor, universal_isp: bool = False) -> torch.Tensor:
     """
-    Všeobecná kamerová a kompresná degradácia (nezávislá od konkrétnej webkamery):
-      - mierny posun jasu, kontrastu, sýtosti a vyváženia bielej,
-      - Gaussovské rozmazanie, senzorový šum a JPEG kompresia.
+    Všeobecná kamerová a kompresná degradácia (nezávislá od konkrétnej kamery):
+      - voliteľný režim `universal_isp=True` rozširuje spektrum pre webkamery, smartfóny (HDR sharpen + gama) a CCTV.
     """
     b = x.shape[0]
     device = x.device
@@ -704,39 +727,62 @@ def _camera_pipeline(x: torch.Tensor) -> torch.Tensor:
     def gate(prob: float) -> torch.Tensor:
         return (torch.rand(b, 1, 1, 1, device=device) < prob).to(x.dtype)
 
+    if universal_isp:
+        # Gamakrivka rôznych senzorov (webcam / mobil / CCTV) v [0, 1]
+        gamma = 0.86 + torch.rand(b, 1, 1, 1, device=device) * 0.30
+        x01 = torch.clamp((x + 1.0) * 0.5, 1e-4, 1.0)
+        x_gam = (x01.pow(gamma) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        g_gam = gate(0.40)
+        x = x * (1.0 - g_gam) + x_gam * g_gam
+
     # Všeobecná variácia sýtosti a kontrastu naprieč rôznymi kamerami
     luma = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
-    chroma_scale = 0.78 + torch.rand(b, 1, 1, 1, device=device) * 0.27
+    c_lo, c_span = (0.76, 0.34) if universal_isp else (0.78, 0.27)
+    chroma_scale = c_lo + torch.rand(b, 1, 1, 1, device=device) * c_span
     x_sat = torch.clamp(luma + (x - luma) * chroma_scale, -1.0, 1.0)
     g_sat = gate(0.45)
     x = x * (1.0 - g_sat) + x_sat * g_sat
 
-    # Rozmazanie (sigma 0..1, len 60 % vzoriek)
-    sigma = torch.rand(b, device=device) * 1.0
-    x_blur = _random_gaussian_blur(x, sigma)
-    g_blur = gate(0.6)
-    x = x * (1.0 - g_blur) + x_blur * g_blur
+    # Rozmazanie vs. smartfónové doostrenie (Unsharp Mask)
+    if universal_isp:
+        sigma = torch.rand(b, device=device) * 1.05
+        x_blur = _random_gaussian_blur(x, sigma)
+        sig_sh = torch.full((b,), 0.85, device=device)
+        amt = 0.12 + torch.rand(b, 1, 1, 1, device=device) * 0.22
+        x_sharp = torch.clamp(x + amt * (x - _random_gaussian_blur(x, sig_sh)), -1.0, 1.0)
+        sel = torch.rand(b, 1, 1, 1, device=device)
+        x = torch.where(sel < 0.45, x_blur, torch.where(sel < 0.70, x_sharp, x))
+    else:
+        sigma = torch.rand(b, device=device) * 1.0
+        x_blur = _random_gaussian_blur(x, sigma)
+        g_blur = gate(0.6)
+        x = x * (1.0 - g_blur) + x_blur * g_blur
 
-    # Jas/kontrast (mierne)
-    brightness = (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.08
-    contrast = 1.0 + (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * 0.10
+    # Jas/kontrast
+    b_amp = 0.09 if universal_isp else 0.08
+    c_amp = 0.11 if universal_isp else 0.10
+    brightness = (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * b_amp
+    contrast = 1.0 + (torch.rand(b, 1, 1, 1, device=device) * 2.0 - 1.0) * c_amp
     mean = x.mean(dim=(1, 2, 3), keepdim=True)
     x_bc = torch.clamp((x - mean) * contrast + mean + brightness, -1.0, 1.0)
-    g_bc = gate(0.5)
+    g_bc = gate(0.50)
     x = x * (1.0 - g_bc) + x_bc * g_bc
 
-    # Teplota farieb / white balance
-    wb = 1.0 + (torch.rand(b, 3, 1, 1, device=device) * 2.0 - 1.0) * 0.05
+    # Teplota farieb / white balance (volfrám vs. denné/LED svetlo)
+    wb_amp = 0.065 if universal_isp else 0.05
+    wb = 1.0 + (torch.rand(b, 3, 1, 1, device=device) * 2.0 - 1.0) * wb_amp
     x = torch.clamp(x * wb, -1.0, 1.0)
 
-    # Senzorový šum (len 50 %)
-    noise = torch.randn_like(x) * (torch.rand(b, 1, 1, 1, device=device) * 0.015)
-    x = x + noise * gate(0.5)
+    # Senzorový šum
+    noise_amp = 0.016 if universal_isp else 0.015
+    noise = torch.randn_like(x) * (torch.rand(b, 1, 1, 1, device=device) * noise_amp)
+    x = x + noise * gate(0.50)
 
-    # JPEG (kvalita 75-95, len 60 % vzoriek)
-    quality = 75.0 + float(torch.rand(1).item()) * 20.0
+    # JPEG kompresia (kvalita 68-95 pre širší gamut kamier/CCTV, resp. 75-95)
+    q_lo, q_span = (68.0, 27.0) if universal_isp else (75.0, 20.0)
+    quality = q_lo + float(torch.rand(1).item()) * q_span
     x_j = _jpeg_approx(x, quality)
-    g_j = gate(0.6)
+    g_j = gate(0.60)
     x = x * (1.0 - g_j) + x_j * g_j
     return x.clamp(-1.0, 1.0)
 
@@ -894,104 +940,153 @@ def get_hybrid_geometry(
         },
     }
 
-    # Nálepky na lícach
+    # Nálepky na lícach (kruhové alebo podočné eye-black pásiky)
     r_dot = max(2.0, min(14.0, float(dot_radius)))
-
-    # Ľavé líce (horno-vnútorná lícna kosť: pts[101]/pts[36]/pts[205] s garanciou medzery od krídla pásky)
-    if has_mesh and len(pts) > 205:
-        p101 = pts[101]
-        p36 = pts[36]
-        p205 = pts[205]
-        lcx = float(0.50 * p101[0] + 0.35 * p36[0] + 0.15 * p205[0])
-        lcy = float(0.50 * p101[1] + 0.35 * p36[1] + 0.15 * p205[1])
+    is_eye_black = ("eye_black" in str(dot_pattern).lower() or "eyeblack" in str(dot_pattern).lower())
+    if is_eye_black:
+        rx_eb = float(np.clip(r_dot * 1.45, 5.5 * s_img, 14.0 * s_img))
+        ry_eb = float(np.clip(r_dot * 0.56, 2.4 * s_img, 6.2 * s_img))
+        l_rx_shape, l_ry_shape = rx_eb, ry_eb
+        r_rx_shape, r_ry_shape = rx_eb, ry_eb
     else:
-        lcx = lx - (nx - lx) * 0.08
-        lcy = ly + (mly - ly) * 0.46
+        l_rx_shape, l_ry_shape = r_dot, r_dot
+        r_rx_shape, r_ry_shape = r_dot, r_dot
 
-    lcx = float(np.clip(lcx + offset_x + left_ox, 6.0, 106.0))
-    lcy = float(np.clip(lcy + offset_y + left_oy, 6.0, 106.0))
+    # Ľavé líce (eye-black pod okom na infraorbitálnej kosti alebo kruhová bodka na lícnej kosti)
+    if is_eye_black:
+        if has_mesh and len(pts) > 145:
+            p117, p118, p119 = pts[117], pts[118], pts[119]
+            lcx = float(0.45 * p117[0] + 0.40 * p118[0] + 0.15 * p119[0])
+            lcy = float(0.45 * p117[1] + 0.40 * p118[1] + 0.15 * p119[1])
+            eye_bot_l = float(pts[145][1])
+            l_tilt_infra = math.atan2(float(pts[119][1] - pts[117][1]), float(pts[119][0] - pts[117][0]))
+        else:
+            lcx = lx + (nx - lx) * 0.04
+            lcy = ly + (mly - ly) * 0.30
+            eye_bot_l = ly + 3.5 * s_img
+            l_tilt_infra = roll
+        lcx = float(np.clip(lcx + offset_x + left_ox, 6.0 * s_img, 106.0 * s_img))
+        lcy = float(np.clip(lcy + offset_y + left_oy, eye_bot_l + l_ry_shape + 2.8 * s_img, 106.0 * s_img))
+    else:
+        if has_mesh and len(pts) > 205:
+            p101 = pts[101]
+            p36 = pts[36]
+            p205 = pts[205]
+            lcx = float(0.50 * p101[0] + 0.35 * p36[0] + 0.15 * p205[0])
+            lcy = float(0.50 * p101[1] + 0.35 * p36[1] + 0.15 * p205[1])
+        else:
+            lcx = lx - (nx - lx) * 0.08
+            lcy = ly + (mly - ly) * 0.46
+        lcx = float(np.clip(lcx + offset_x + left_ox, 6.0, 106.0))
+        lcy = float(np.clip(lcy + offset_y + left_oy, 6.0, 106.0))
+        l_tilt_infra = roll
 
     if has_mesh:
-        l_cos_raw, l_tilt, _ = get_surface_geometry_at_coords(pts, lcx, lcy, roll)
+        l_cos_raw, l_tilt_surf, _ = get_surface_geometry_at_coords(pts, lcx, lcy, roll)
         l_cos = float(np.clip(l_cos_raw, 0.87, 0.96))
+        l_tilt = float(np.clip(l_tilt_infra, roll - 0.25, roll + 0.25)) if is_eye_black else float(l_tilt_surf)
     else:
         l_cos, l_tilt = 0.90, roll
 
     hw_left_actual = float(eff_w) * 0.5 * float(np.clip(cos_wall_l / 0.62, 0.52, 1.18))
-    min_dot_gap = 2.0 * s_img
+    min_dot_gap = (1.5 if is_eye_black else 2.0) * s_img
     strip_left_edge = float(strip_cx) - hw_left_actual
-    max_lcx_allowed = strip_left_edge - r_dot * l_cos - min_dot_gap
+    max_lcx_allowed = strip_left_edge - l_rx_shape * l_cos - min_dot_gap
     if lcx > max_lcx_allowed:
         lcx = float(np.clip(max_lcx_allowed, 6.0 * s_img, 106.0 * s_img))
 
     l_mask, l_relief, l_sh, _ = create_elliptical_patch_mask(
         img_size=img_size,
         center=(lcy, lcx),
-        radius_x=r_dot * l_cos,
-        radius_y=r_dot,
+        radius_x=l_rx_shape * l_cos,
+        radius_y=l_ry_shape,
         angle_rad=l_tilt,
         feather=eff_feather,
     )
     l_mask, l_relief = l_mask.to(device), l_relief.to(device)
     full_shadow = torch.maximum(full_shadow, l_sh.to(device) * 0.48)
 
+    d_pad_lx = int(math.ceil(l_rx_shape)) + 3
+    d_pad_ly = int(math.ceil(l_ry_shape)) + 3
     d_pad = int(math.ceil(r_dot)) + 3
     lcy_i, lcx_i = int(round(lcy)), int(round(lcx))
-    ly1, ly2 = max(0, lcy_i - d_pad), min(img_size, lcy_i + d_pad)
-    lx1, lx2 = max(0, lcx_i - d_pad), min(img_size, lcx_i + d_pad)
+    ly1, ly2 = max(0, lcy_i - d_pad_ly), min(img_size, lcy_i + d_pad_ly)
+    lx1, lx2 = max(0, lcx_i - d_pad_lx), min(img_size, lcx_i + d_pad_lx)
     boxes["left_dot"] = (ly1, ly2, lx1, lx2)
     boxes["foreshortening_left"] = float(l_cos)
     boxes.setdefault("dot_geom", {})["left_dot"] = (lcx, lcy, float(l_cos), float(l_tilt))
+    if is_eye_black:
+        boxes.setdefault("dot_shapes", {})["left_dot"] = ("eye_black", float(l_rx_shape), float(l_ry_shape))
 
     full_mask = torch.maximum(strip_mask, l_mask)
     full_relief = torch.ones_like(full_mask)
     full_relief = torch.where(strip_mask > 0.1, strip_relief, full_relief)
     full_relief = torch.where(l_mask > 0.1, torch.clamp(l_relief, 0.90, 1.02), full_relief)
 
-    # Pravé líce (odmerané na lícnej kosti medzi pts[425] a pts[330] s garanciou medzery od krídla pásky)
+    # Pravé líce (eye-black pod okom na infraorbitálnej kosti alebo kruhová bodka na lícnej kosti)
     if "1_cheek" not in dot_pattern and "1 nálepka" not in dot_pattern:
-        if has_mesh and len(pts) > 425:
-            p330 = pts[330]
-            p266 = pts[266]
-            p425 = pts[425]
-            rcx = float(0.50 * p330[0] + 0.35 * p266[0] + 0.15 * p425[0])
-            rcy = float(0.50 * p330[1] + 0.35 * p266[1] + 0.15 * p425[1])
+        if is_eye_black:
+            if has_mesh and len(pts) > 374:
+                p346, p347, p348 = pts[346], pts[347], pts[348]
+                rcx = float(0.45 * p346[0] + 0.40 * p347[0] + 0.15 * p348[0])
+                rcy = float(0.45 * p346[1] + 0.40 * p347[1] + 0.15 * p348[1])
+                eye_bot_r = float(pts[374][1])
+                r_tilt_infra = math.atan2(float(pts[346][1] - pts[348][1]), float(pts[346][0] - pts[348][0]))
+            else:
+                rcx = rx - (rx - nx) * 0.04
+                rcy = ry + (mry - ry) * 0.30
+                eye_bot_r = ry + 3.5 * s_img
+                r_tilt_infra = roll
+            rcx = float(np.clip(rcx + offset_x + right_ox, 6.0 * s_img, 106.0 * s_img))
+            rcy = float(np.clip(rcy + offset_y + right_oy, eye_bot_r + r_ry_shape + 2.8 * s_img, 106.0 * s_img))
         else:
-            rcx = rx + (rx - nx) * 0.08
-            rcy = ry + (mry - ry) * 0.46
-
-        rcx = float(np.clip(rcx + offset_x + right_ox, 6.0, 106.0))
-        rcy = float(np.clip(rcy + offset_y + right_oy, 6.0, 106.0))
+            if has_mesh and len(pts) > 425:
+                p330 = pts[330]
+                p266 = pts[266]
+                p425 = pts[425]
+                rcx = float(0.50 * p330[0] + 0.35 * p266[0] + 0.15 * p425[0])
+                rcy = float(0.50 * p330[1] + 0.35 * p266[1] + 0.15 * p425[1])
+            else:
+                rcx = rx + (rx - nx) * 0.08
+                rcy = ry + (mry - ry) * 0.46
+            rcx = float(np.clip(rcx + offset_x + right_ox, 6.0, 106.0))
+            rcy = float(np.clip(rcy + offset_y + right_oy, 6.0, 106.0))
+            r_tilt_infra = roll
 
         if has_mesh:
-            r_cos_raw, r_tilt, _ = get_surface_geometry_at_coords(pts, rcx, rcy, roll)
+            r_cos_raw, r_tilt_surf, _ = get_surface_geometry_at_coords(pts, rcx, rcy, roll)
             r_cos = float(np.clip(r_cos_raw, 0.87, 0.96))
+            r_tilt = float(np.clip(r_tilt_infra, roll - 0.25, roll + 0.25)) if is_eye_black else float(r_tilt_surf)
         else:
             r_cos, r_tilt = 0.90, roll
 
         hw_right_actual = float(eff_w) * 0.5 * float(np.clip(cos_wall_r / 0.62, 0.52, 1.18))
         strip_right_edge = float(strip_cx) + hw_right_actual
-        min_rcx_allowed = strip_right_edge + r_dot * r_cos + min_dot_gap
+        min_rcx_allowed = strip_right_edge + r_rx_shape * r_cos + min_dot_gap
         if rcx < min_rcx_allowed:
             rcx = float(np.clip(min_rcx_allowed, 6.0 * s_img, 106.0 * s_img))
 
         r_mask, r_relief, r_sh, _ = create_elliptical_patch_mask(
             img_size=img_size,
             center=(rcy, rcx),
-            radius_x=r_dot * r_cos,
-            radius_y=r_dot,
+            radius_x=r_rx_shape * r_cos,
+            radius_y=r_ry_shape,
             angle_rad=r_tilt,
             feather=eff_feather,
         )
         r_mask, r_relief = r_mask.to(device), r_relief.to(device)
         full_shadow = torch.maximum(full_shadow, r_sh.to(device) * 0.48)
 
+        d_pad_rx = int(math.ceil(r_rx_shape)) + 3
+        d_pad_ry = int(math.ceil(r_ry_shape)) + 3
         rcy_i, rcx_i = int(round(rcy)), int(round(rcx))
-        ry1, ry2 = max(0, rcy_i - d_pad), min(img_size, rcy_i + d_pad)
-        rx1, rx2 = max(0, rcx_i - d_pad), min(img_size, rcx_i + d_pad)
+        ry1, ry2 = max(0, rcy_i - d_pad_ry), min(img_size, rcy_i + d_pad_ry)
+        rx1, rx2 = max(0, rcx_i - d_pad_rx), min(img_size, rcx_i + d_pad_rx)
         boxes["right_dot"] = (ry1, ry2, rx1, rx2)
         boxes["foreshortening_right"] = float(r_cos)
         boxes.setdefault("dot_geom", {})["right_dot"] = (rcx, rcy, float(r_cos), float(r_tilt))
+        if is_eye_black:
+            boxes.setdefault("dot_shapes", {})["right_dot"] = ("eye_black", float(r_rx_shape), float(r_ry_shape))
 
         full_mask = torch.maximum(full_mask, r_mask)
         full_relief = torch.where(r_mask > 0.1, torch.clamp(r_relief, 0.90, 1.02), full_relief)
@@ -1148,7 +1243,23 @@ def generate_printable_sheet(
     mm_per_px = float(mm_per_px)
 
     def _render_flat_dot(key, rgb_tex, geo, flat):
-        """Textúra kruhovej nálepky je už natívne parametrizovaná v plochých papierových súradniciach."""
+        """Textúra kruhovej alebo podočnej (eye-black) nálepky parametrizovaná v plochých súradniciach."""
+        if geo.get("shape") == "eye_black":
+            w_mm = float(geo.get("mm_w", EYE_BLACK_LEN_MM))
+            h_mm = float(geo.get("mm_h", EYE_BLACK_H_MM))
+            w_px = max(12, int(round(w_mm * MM_TO_PX)))
+            h_px = max(8, int(round(h_mm * MM_TO_PX)))
+            flat_rgb = cv2.resize(rgb_tex, (w_px, h_px), interpolation=cv2.INTER_CUBIC)
+            alpha_u8 = np.zeros((h_px, w_px), dtype=np.uint8)
+            cv2.ellipse(alpha_u8, (w_px // 2, h_px // 2), (w_px // 2, h_px // 2), 0, 0, 360, 255, -1, cv2.LINE_AA)
+            return {
+                "key": key,
+                "rgb": np.ascontiguousarray(flat_rgb),
+                "alpha": np.ascontiguousarray(alpha_u8),
+                "mm_w": w_mm,
+                "mm_h": h_mm,
+                "label": geo.get("label", key),
+            }
         r_img = float(flat["r"])
         d_mm = 2.0 * r_img * mm_per_px
         side = max(8, int(round(d_mm * MM_TO_PX)))
@@ -1261,8 +1372,12 @@ def generate_printable_sheet(
     eff_strip_wings_mm = STRIP_WINGS_MM * strip_scale_ratio
 
     dot_geo_any = geometry.get("left_dot") or geometry.get("right_dot") or {}
-    r_dot_eff_val = float(dot_geo_any.get("dot_radius_eff", 5.0))
-    eff_dot_diam_mm = DOT_DIAM_MM * float(np.clip(r_dot_eff_val / 5.0, 0.65, 1.50))
+    r_dot_eff_val = float(dot_geo_any.get("dot_radius_eff", 6.0))
+    dot_scale_ratio = float(np.clip(r_dot_eff_val / 6.0, 0.65, 1.45))
+    eff_dot_diam_mm = DOT_DIAM_MM * dot_scale_ratio
+    eff_eb_len_mm = EYE_BLACK_LEN_MM * dot_scale_ratio
+    eff_eb_h_mm = EYE_BLACK_H_MM * dot_scale_ratio
+    is_eye_black_sheet = (dot_geo_any.get("shape") == "eye_black")
 
     # Kalibračné meradlo (50 mm)
     bar_x, bar_y = 100, 120
@@ -1272,9 +1387,10 @@ def generate_printable_sheet(
     cv2.line(sheet, (bar_x + bar_len, bar_y - 14), (bar_x + bar_len, bar_y + 14), (0, 0, 0), 3)
     cv2.putText(sheet, "50.0 mm (100% mierka)", (bar_x + 15, bar_y - 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 0), 1, cv2.LINE_AA)
+    cheek_desc = f"Eye-Black: {eff_eb_len_mm:.1f}x{eff_eb_h_mm:.1f} mm" if is_eye_black_sheet else f"Nalepky: {eff_dot_diam_mm:.1f} mm"
     cv2.putText(
         sheet,
-        f"Paska: {eff_strip_len_mm:.1f}x{eff_strip_wings_mm:.1f} mm | Nalepky: {eff_dot_diam_mm:.1f} mm | Lave lice = pod tvoje vlastne lave oko",
+        f"Paska: {eff_strip_len_mm:.1f}x{eff_strip_wings_mm:.1f} mm | {cheek_desc} | Lave lice = pod tvoje vlastne lave oko",
         (bar_x + bar_len + 45, bar_y - 18),
         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (40, 40, 40), 1, cv2.LINE_AA,
     )
@@ -1449,6 +1565,26 @@ def generate_printable_sheet(
             cv2.putText(sheet, label, (max(20, x_pos + R - 62), y_pos - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (50, 50, 50), 1, cv2.LINE_AA)
         return D, D
 
+    def _draw_exact_eyeblack(tex_rgb, key="", w_mm=25.0, h_mm=9.5, x_pos=100, y_pos=260, label=""):
+        W = int(round(w_mm * MM_TO_PX))
+        H = int(round(h_mm * MM_TO_PX))
+        mask_e = np.zeros((H, W), dtype=np.uint8)
+        cv2.ellipse(mask_e, (W // 2, H // 2), (W // 2, H // 2), 0, 0, 360, 255, -1, cv2.LINE_AA)
+
+        tex_res = cv2.resize(tex_rgb, (W, H), interpolation=cv2.INTER_CUBIC)
+        a_norm = (mask_e.astype(np.float32) / 255.0)[:, :, np.newaxis]
+        target_roi = sheet[y_pos:y_pos + H, x_pos:x_pos + W].astype(np.float32)
+        blended = tex_res.astype(np.float32) * a_norm + target_roi * (1.0 - a_norm)
+        sheet[y_pos:y_pos + H, x_pos:x_pos + W] = np.clip(blended, 0, 255).astype(np.uint8)
+
+        cv2.ellipse(sheet, (x_pos + W // 2, y_pos + H // 2), (W // 2, H // 2), 0, 0, 360, (60, 60, 60), 2, cv2.LINE_AA)
+        top_cx = x_pos + W // 2
+        top_cy = y_pos - 5
+        cv2.fillPoly(sheet, [np.array([[top_cx, top_cy - 10], [top_cx - 7, top_cy], [top_cx + 7, top_cy]], dtype=np.int32)], (0, 140, 0))
+        if label:
+            cv2.putText(sheet, label, (max(20, x_pos + W // 2 - 74), y_pos - 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (50, 50, 50), 1, cv2.LINE_AA)
+        return W, H
+
     # Vykreslenie presných tvarov podľa reálnych rozmerov (2 sady vedľa seba / pod sebou na A4)
     has_strip = ("strip" in patches) or ("bandage" in patches)
     if has_strip:
@@ -1476,14 +1612,24 @@ def generate_printable_sheet(
             )
             cx += w_strip + 90
             d_dot = int(round(eff_dot_diam_mm * MM_TO_PX))
+            h_eb = int(round(eff_eb_h_mm * MM_TO_PX))
             dot_y = y_row + (h_strip - d_dot) // 2
+            eb_y = y_row + (h_strip - h_eb) // 2
             # Z tvojho anatomického pohľadu: right_dot = pod tvoje ľavé oko, left_dot = pod tvoje pravé oko
             if r_tex is not None:
-                d1, _ = _draw_exact_circle(r_tex, "right_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje LAVE lice")
-                cx += d1 + 65
+                if (geometry.get("right_dot") or {}).get("shape") == "eye_black":
+                    w1, _ = _draw_exact_eyeblack(r_tex, "right_dot", eff_eb_len_mm, eff_eb_h_mm, cx, eb_y, "Tvoje LAVE podocie")
+                    cx += w1 + 55
+                else:
+                    d1, _ = _draw_exact_circle(r_tex, "right_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje LAVE lice")
+                    cx += d1 + 65
             if l_tex is not None:
-                d2, _ = _draw_exact_circle(l_tex, "left_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje PRAVE lice")
-                cx += d2 + 65
+                if (geometry.get("left_dot") or {}).get("shape") == "eye_black":
+                    w2, _ = _draw_exact_eyeblack(l_tex, "left_dot", eff_eb_len_mm, eff_eb_h_mm, cx, eb_y, "Tvoje PRAVE podocie")
+                    cx += w2 + 55
+                else:
+                    d2, _ = _draw_exact_circle(l_tex, "left_dot", eff_dot_diam_mm, cx, dot_y, "Tvoje PRAVE lice")
+                    cx += d2 + 65
             if c_tex is not None:
                 d3, _ = _draw_exact_circle(c_tex, "chin_dot", eff_dot_diam_mm, cx, dot_y, "Tvoja BRADA")
                 cx += d3 + 65
@@ -1577,11 +1723,16 @@ def build_printable_payload(boxes: dict, spec_items: dict, mm_per_px: float):
                         "label": labels[key]}
         else:
             rk_eff = r_glab_eff if key == "glabella_dot" else r_dot_eff
-            geo[key] = {"mm_w": 2.0 * rk_eff * mm_per_px, "mm_h": 2.0 * rk_eff * mm_per_px,
+            shape_info = (boxes.get("dot_shapes") or {}).get(key)
+            is_eb = bool(shape_info and shape_info[0] == "eye_black")
+            scale_dot = float(np.clip(rk_eff / 6.0, 0.65, 1.45))
+            geo[key] = {"mm_w": (EYE_BLACK_LEN_MM * scale_dot) if is_eb else (2.0 * rk_eff * mm_per_px),
+                        "mm_h": (EYE_BLACK_H_MM * scale_dot) if is_eb else (2.0 * rk_eff * mm_per_px),
                         "unsquash": 1.0 / max(0.45, cos_by_key.get(key, 0.85)),
                         "rotate_deg": 0.0,
                         "dot_radius_eff": rk_eff,
                         "glabella_ratio": rk_eff / max(1.0, r_dot_eff),
+                        "shape": "eye_black" if is_eb else "circle",
                         "label": labels[key]}
             dg = (boxes.get("dot_geom") or {}).get(key)
             if dg is not None:

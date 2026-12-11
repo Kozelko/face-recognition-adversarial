@@ -27,6 +27,7 @@ Musí sa dať importovať samostatne:
 """
 
 import math
+import time
 import ctypes
 try:  # pragma: no cover - platform specific OpenCV/PNG shim used elsewhere in repo
     ctypes.CDLL(
@@ -84,6 +85,7 @@ PRINTABLE_ANCHORS = [
 # systémov (InsightFace, KYC, hraničné kontroly, CCTV) a majú najhustejšie uhlové zhluky na hypersfére.
 DEFAULT_ARCH_PRIORS = {
     "ArcFace": 3.80,
+    "ArcFace (R100-Glint360K)": 3.80,
     "AdaFace": 4.80,
     "FaceNet": 3.10,
     "FaceNet (CASIA)": 3.10,
@@ -95,6 +97,63 @@ DEFAULT_MARGIN_LOW = 0.22   # prísna hranica pre bezpečnú rezervu pod prahom 
 
 # Priehľadnosť materiálu (0.99 = 100% nepriehľadný fyzický papier pri zachovaní fotometrie).
 PATCH_BLEND_FACTOR = 0.99
+
+
+def select_impostor_centroids(
+    v_self_by_model: dict[str, torch.Tensor],
+    candidate_bank: dict[str, dict[str, torch.Tensor]] | None,
+    exclude_id: str | None = None,
+    mode: str = "nearest_orth",
+    max_self_cos: float = 0.38,
+) -> dict[str, torch.Tensor]:
+    """
+    Vyberie cieľový cudzí centroid pre každý model podľa zvolenej stratégie:
+      - 'farthest': najvzdialenejší cudzí klaster v galérii (v2 baseline),
+      - 'nearest': najbližší cudzí klaster s cos < max_self_cos (kratšia uhlová dráha pod prah),
+      - 'nearest_orth': najbližší cudzí klaster zortogonalizovaný proti v_self (nikdy neťahá späť k sebe).
+    """
+    out: dict[str, torch.Tensor] = {}
+    for m_name, orig_vec in v_self_by_model.items():
+        if orig_vec is None:
+            continue
+        v_s = F.normalize(orig_vec.detach().reshape(1, -1), p=2, dim=-1)
+        bank_m = (candidate_bank or {}).get(m_name, {}) if isinstance(candidate_bank, dict) else {}
+        chosen = None
+        if mode == "farthest":
+            best_cs = float("inf")
+            for cid, id_vec in bank_m.items():
+                if exclude_id is not None and cid == exclude_id:
+                    continue
+                vo = F.normalize(id_vec.to(v_s.device).detach().reshape(1, -1), p=2, dim=-1)
+                cs = float(F.cosine_similarity(v_s, vo).mean().item())
+                if cs < best_cs and cs < 0.70:
+                    best_cs = cs
+                    chosen = vo
+        else:
+            best_near_cs = -float("inf")
+            best_near = None
+            best_fb_cs = float("inf")
+            best_fb = None
+            for cid, id_vec in bank_m.items():
+                if exclude_id is not None and cid == exclude_id:
+                    continue
+                vo = F.normalize(id_vec.to(v_s.device).detach().reshape(1, -1), p=2, dim=-1)
+                cs = float(F.cosine_similarity(v_s, vo).mean().item())
+                if cs < max_self_cos and cs > best_near_cs:
+                    best_near_cs = cs
+                    best_near = vo
+                if cs < best_fb_cs:
+                    best_fb_cs = cs
+                    best_fb = vo
+            chosen = best_near if best_near is not None else best_fb
+            if chosen is not None and mode == "nearest_orth":
+                proj = F.cosine_similarity(chosen, v_s).clamp_min(0.0).unsqueeze(-1)
+                chosen = F.normalize(chosen - proj * v_s, p=2, dim=-1)
+
+        if chosen is None:
+            chosen = F.normalize(-0.55 * v_s + 0.45 * torch.roll(v_s, shifts=17, dims=-1), p=2, dim=-1)
+        out[m_name] = chosen.detach()
+    return out
 
 
 def _anchors_tensor(device):
@@ -164,8 +223,9 @@ def _build_region_specs(patches, boxes):
 
 
 def _eot_forward(canvas: torch.Tensor, image: torch.Tensor, full_mask: torch.Tensor,
-                 eot: bool, K: int | None = None, boxes: dict | None = None):
-    """Fyzikálne EoT: kontaktný tieň + jitter nalepenia + perspektívna homografia + kamera."""
+                 eot: bool, K: int | None = None, boxes: dict | None = None,
+                 universal_eot: bool = False):
+    """Fyzikálne EoT: kontaktný tieň + jitter nalepenia + perspektívna homografia + multi-camera ISP."""
     if K is None:
         K = EOT_BATCH
     if not eot:
@@ -183,8 +243,8 @@ def _eot_forward(canvas: torch.Tensor, image: torch.Tensor, full_mask: torch.Ten
     image_r = image.repeat(k, 1, 1, 1) if b == 1 else image
     img_sh_r = img_sh.repeat(k, 1, 1, 1) if b == 1 else img_sh
     mask_r = full_mask.repeat(k, 1, 1, 1) if full_mask.shape[0] == 1 else full_mask
-    canvas_r, mask_r = _patch_placement_jitter(canvas_r, mask_r)
-    grid = _eot_grid(k, h, w, canvas.device)
+    canvas_r, mask_r = _patch_placement_jitter(canvas_r, mask_r, strong_jitter=universal_eot)
+    grid = _eot_grid(k, h, w, canvas.device, strong_jitter=universal_eot)
     trans_canvas = F.grid_sample(canvas_r, grid, mode="bilinear", padding_mode="border", align_corners=False)
     trans_image = F.grid_sample(image_r, grid, mode="bilinear", padding_mode="border", align_corners=False)
     trans_img_sh = F.grid_sample(img_sh_r, grid, mode="bilinear", padding_mode="border", align_corners=False)
@@ -192,8 +252,8 @@ def _eot_forward(canvas: torch.Tensor, image: torch.Tensor, full_mask: torch.Ten
     trans_mask = torch.clamp(trans_mask, 0.0, 1.0)
     trans_canvas_ink = printer_inkjet_forward(trans_canvas)
     adv = (1.0 - trans_mask) * trans_img_sh + trans_mask * trans_canvas_ink
-    base = _camera_pipeline(trans_image.contiguous())
-    return _camera_pipeline(adv), base
+    base = _camera_pipeline(trans_image.contiguous(), universal_isp=universal_eot)
+    return _camera_pipeline(adv, universal_isp=universal_eot), base
 
 
 def _div_params(h: int, w: int, prob: float = 0.65):
@@ -338,6 +398,10 @@ def ensemble_hybrid_patch_attack(
     shared_dot: bool = False,
     frozen_keys: set[str] | list[str] | tuple[str, ...] | None = None,
     glabella_scale: float = 0.75,
+    impostor_mode: str = "nearest_orth",
+    hard_pad_constraint: bool = True,
+    universal_eot: bool = True,
+    low_vram: bool = False,
 ) -> tuple:
     """
     BioMesh-SpecPatch: Ensemblový 3D-geometrický frekvenčne-ukotvený hybridný útok (Téza D).
@@ -553,7 +617,8 @@ def ensemble_hybrid_patch_attack(
             if multiscale:
                 c_up = F.interpolate(params[f"{pg}_coarse"], size=(th, tw), mode="bicubic", align_corners=False)
                 m_up = F.interpolate(params[f"{pg}_mid"], size=(th, tw), mode="bicubic", align_corners=False)
-                delta = _gblur_fixed(0.95 * c_up + 0.85 * m_up, sigma=0.45)
+                smooth_sig = 0.48 if universal_eot else 0.45
+                delta = _gblur_fixed(0.95 * c_up + 0.85 * m_up, sigma=smooth_sig)
             else:
                 delta = params[pg]
 
@@ -615,24 +680,8 @@ def ensemble_hybrid_patch_attack(
     if impostor_centroids is None and impostor_weight > 0.0:
         imp_list = []
         for g_idx in range(len(geo)):
-            imp_auto = {}
-            for m_name in models:
-                orig_vec = _orig_emb(g_idx, m_name)
-                chosen_imp = None
-                if gallery_bank and m_name in gallery_bank:
-                    min_s = float("inf")
-                    for _, id_vec in gallery_bank[m_name].items():
-                        v = id_vec.to(orig_vec.device)
-                        if v.dim() == 1:
-                            v = v.unsqueeze(0)
-                        cs = float(F.cosine_similarity(orig_vec, v).mean().item())
-                        if cs < min_s and cs < 0.70:
-                            min_s = cs
-                            chosen_imp = v
-                if chosen_imp is None:
-                    chosen_imp = F.normalize(-0.55 * orig_vec + 0.45 * torch.roll(orig_vec, shifts=17, dims=-1), p=2, dim=-1)
-                imp_auto[m_name] = chosen_imp.detach()
-            imp_list.append(imp_auto)
+            v_self_g = {m_name: _orig_emb(g_idx, m_name) for m_name in models}
+            imp_list.append(select_impostor_centroids(v_self_g, gallery_bank, mode=impostor_mode))
         impostor_centroids = imp_list if len(geo) > 1 else imp_list[0]
 
     def _flat_grads(grads, smooth: bool = False, norm_per_tensor: bool = True):
@@ -664,6 +713,13 @@ def ensemble_hybrid_patch_attack(
                     saved_grad_flags.append((p_m, True))
                     p_m.requires_grad_(False)
 
+    use_offload = bool(low_vram and device.type == "cuda")
+    if use_offload:
+        for _m_obj in models.values():
+            if isinstance(_m_obj, nn.Module):
+                _m_obj.to("cpu")
+        torch.cuda.empty_cache()
+
     best_score = float("inf")
     best_params = None
 
@@ -688,7 +744,9 @@ def ensemble_hybrid_patch_attack(
             region_specs = _build_region_specs(patches, boxes)
             canvas, _ = _build_canvas(base, region_specs, gain_full, full_relief, PATCH_BLEND_FACTOR, boxes=boxes)
 
-            model_input, base_warps = _eot_forward(canvas, base, full_mask, eot, K=eot_k, boxes=boxes)
+            model_input, base_warps = _eot_forward(
+                canvas, base, full_mask, eot, K=eot_k, boxes=boxes, universal_eot=universal_eot
+            )
             model_input = model_input.contiguous()
             clean_input = composite_realistic_stickers(base, canvas, full_mask, boxes=boxes).contiguous()
 
@@ -710,7 +768,7 @@ def ensemble_hybrid_patch_attack(
             nat = sum(_naturalness_loss(p) for p in patches.values()) / max(1, len(patches))
             reg_total = nps_weight * nps + tv_weight * tv + naturalness_weight * nat + reg_weight * reg
 
-        # PAD-AWARE adaptívna hinge penalizácia (target LIVE >= 0.80 bez plytvania rozpočtom nad prahom)
+        # PAD-AWARE adaptívna hinge penalizácia (tvrdý exponenciálny prah pod 0.70 pre zachovanie liveness)
         pad_term = None
         pad_score = None
         if pad_model is not None:
@@ -718,7 +776,14 @@ def ensemble_hybrid_patch_attack(
                 pad_eot_s = pad_model(step_batches[0][1]).mean()
                 pad_clean_s = pad_model(step_batches[0][3]).mean()
                 pad_score = 0.60 * pad_clean_s + 0.40 * pad_eot_s
-                pad_term = pad_weight * (F.relu(0.83 - pad_clean_s) + 0.6 * F.relu(0.76 - pad_eot_s))
+                if hard_pad_constraint:
+                    def _hard_pad_loss(p):
+                        soft = F.relu(0.84 - p)
+                        hard = F.relu(0.70 - p)
+                        return soft + 3.5 * hard.pow(2) + 2.0 * (torch.exp(torch.clamp(3.0 * hard, max=6.0)) - 1.0)
+                    pad_term = pad_weight * (_hard_pad_loss(pad_clean_s) + 0.75 * _hard_pad_loss(pad_eot_s))
+                else:
+                    pad_term = pad_weight * (F.relu(0.83 - pad_clean_s) + 0.6 * F.relu(0.76 - pad_eot_s))
             except Exception:
                 pad_term = None
 
@@ -751,20 +816,25 @@ def ensemble_hybrid_patch_attack(
                     w_off += kw
 
             grad_cat = torch.cat(grad_chunks, dim=0)
-            if use_raw:
-                all_emb, all_raw = _forward_raw(m, grad_cat)
-            else:
-                all_emb = m(grad_cat)
-                all_raw = None
+            use_amp = (device.type == "cuda")
+            with torch.cuda.amp.autocast(enabled=use_amp):
+                if use_raw:
+                    all_emb, all_raw = _forward_raw(m, grad_cat)
+                else:
+                    all_emb = m(grad_cat)
+                    all_raw = None
+            all_emb = all_emb.float()
+            if all_raw is not None:
+                all_raw = all_raw.float()
 
             if warp_chunks:
                 warp_cat = torch.cat(warp_chunks, dim=0)
-                with torch.no_grad():
+                with torch.no_grad(), torch.cuda.amp.autocast(enabled=use_amp):
                     if use_raw:
                         all_w_emb, all_w_raw = _forward_raw(m, warp_cat)
-                        all_w_emb, all_w_raw = all_w_emb.detach(), all_w_raw.detach()
+                        all_w_emb, all_w_raw = all_w_emb.float().detach(), all_w_raw.float().detach()
                     else:
-                        all_w_emb = m(warp_cat).detach()
+                        all_w_emb = m(warp_cat).float().detach()
                         all_w_raw = None
             else:
                 all_w_emb = all_w_raw = None
@@ -856,11 +926,15 @@ def ensemble_hybrid_patch_attack(
             flat_items = []
             cur_sims = []
             for name, m in models.items():
+                if use_offload and isinstance(m, nn.Module):
+                    m.to(device)
                 m_loss, m_sim = _model_loss(name, m)
                 cur_sims.append(m_sim)
                 g = torch.autograd.grad(m_loss, param_list,
                                         retain_graph=True, allow_unused=True)
                 del m_loss
+                if use_offload and isinstance(m, nn.Module):
+                    m.to("cpu")
                 flat = _flat_grads(g, smooth=True, norm_per_tensor=False)
                 rms = flat.pow(2).mean().sqrt().clamp_min(1e-8)
                 flat_items.append((name, m_sim, flat / rms))
@@ -876,7 +950,14 @@ def ensemble_hybrid_patch_attack(
                 model_grads.append(flat_unit * (hardness_w * arch_w))
             if cur_sims and it >= int(num_iter * 0.45):
                 over_44 = sum(max(0.0, s - 0.44) * 18.0 for s in cur_sims) + 28.0 * max(0.0, max_sim - 0.45)
-                pad_pen = max(0.0, 0.80 - float(pad_score.detach().item())) * 10.0 if pad_score is not None else 0.0
+                if pad_score is not None:
+                    ps_val = float(pad_score.detach().item())
+                    if hard_pad_constraint:
+                        pad_pen = max(0.0, 0.78 - ps_val) * 14.0 + max(0.0, 0.65 - ps_val) * 28.0
+                    else:
+                        pad_pen = max(0.0, 0.80 - ps_val) * 10.0
+                else:
+                    pad_pen = 0.0
                 sc = over_44 + pad_pen + 0.6 * max_sim + 0.4 * (sum(cur_sims) / len(cur_sims))
                 if sc < best_score:
                     best_score = sc
@@ -889,12 +970,28 @@ def ensemble_hybrid_patch_attack(
             dir_rms = direction.pow(2).mean().sqrt().clamp_min(1e-8)
             direction = direction / dir_rms
 
-            aux = reg_total if pad_term is None else reg_total + pad_term
-            g_aux = _flat_grads(torch.autograd.grad(aux, param_list, allow_unused=True), smooth=False, norm_per_tensor=False)
-            del aux, reg_total, pad_term, step_batches, patches, flat_items
-            g_aux_rms = g_aux.pow(2).mean().sqrt().clamp_min(1e-8)
-            aux_weight = 0.18 if (pad_score is not None and pad_score < 0.80) else 0.025
-            direction = direction + aux_weight * (g_aux / g_aux_rms)
+            if hard_pad_constraint and pad_term is not None:
+                g_reg = _flat_grads(
+                    torch.autograd.grad(reg_total, param_list, retain_graph=True, allow_unused=True),
+                    smooth=False, norm_per_tensor=False,
+                )
+                g_pad = _flat_grads(
+                    torch.autograd.grad(pad_term, param_list, allow_unused=True),
+                    smooth=False, norm_per_tensor=False,
+                )
+                del reg_total, pad_term, step_batches, patches, flat_items
+                g_reg_rms = g_reg.pow(2).mean().sqrt().clamp_min(1e-8)
+                g_pad_rms = g_pad.pow(2).mean().sqrt().clamp_min(1e-8)
+                ps_val = float(pad_score.detach().item())
+                pad_gw = 0.04 if ps_val >= 0.80 else (0.24 if ps_val >= 0.70 else (0.50 if ps_val >= 0.50 else 0.75))
+                direction = direction + 0.025 * (g_reg / g_reg_rms) + pad_gw * (g_pad / g_pad_rms)
+            else:
+                aux = reg_total if pad_term is None else reg_total + pad_term
+                g_aux = _flat_grads(torch.autograd.grad(aux, param_list, allow_unused=True), smooth=False, norm_per_tensor=False)
+                del aux, reg_total, pad_term, step_batches, patches, flat_items
+                g_aux_rms = g_aux.pow(2).mean().sqrt().clamp_min(1e-8)
+                aux_weight = 0.18 if (pad_score is not None and pad_score < 0.80) else 0.025
+                direction = direction + aux_weight * (g_aux / g_aux_rms)
 
             use_sign_step = (update_rule == "sign") or (update_rule == "sign_adam" and it < adam_start_it)
             if update_rule == "sign_adam" and it == adam_start_it:
@@ -976,9 +1073,17 @@ def ensemble_hybrid_patch_attack(
         with torch.no_grad():
             for p in params.values():
                 p.clamp_(-1.8, 1.8)
+        if it > 0 and (it % 30 == 0 or it == num_iter - 1) and 'cur_sims' in locals() and cur_sims:
+            ps_txt = f" PAD={float(pad_score.detach().item()):.2f}" if pad_score is not None else ""
+            print(f"    [it {it + 1}/{num_iter}] mean={sum(cur_sims)/len(cur_sims):.3f} max={max(cur_sims):.3f}{ps_txt}", flush=True)
+        time.sleep(0.012)
     finally:
         for p_m, flag in saved_grad_flags:
             p_m.requires_grad_(flag)
+        if use_offload:
+            for _m_obj in models.values():
+                if isinstance(_m_obj, nn.Module):
+                    _m_obj.to(device)
 
     # --- Finálna kompozícia (bez EOT) ---
     with torch.no_grad():
