@@ -1,0 +1,12 @@
+section,attack,target,n_samples,std_sim,std_asr50,at_sim,at_asr50,arcface_sim,adaface_sim,pad_live_pct
+Digital_WB,FGSM_8_255,BenchmarkCNN_Standard,20,0.5409,30.0,0.9215,0.0,-,-,56.36
+Digital_WB,PGD20_8_255,BenchmarkCNN_Standard,20,-0.945,100.0,0.9549,0.0,-,-,85.12
+Digital_WB,FGSM_8_255,BenchmarkCNN_PGD_AT,20,0.5586,25.0,0.7846,0.0,-,-,76.01
+Digital_WB,PGD20_8_255,BenchmarkCNN_PGD_AT,20,-0.0921,100.0,0.3062,85.0,-,-,83.62
+Physical_Hybrid_TEST6,Clean_Face,All_Defenses,6,0.7622,0.0,0.7877,0.0,0.677,0.7049,61.49
+Physical_Hybrid_TEST6,SinglePatch_ArcFace_BB,All_Defenses,6,0.4993,50.0,0.6607,0.0,0.6032,0.6034,46.08
+Physical_Hybrid_TEST6,BioMesh_v3_2ch_BlackBox_AT,All_Defenses,6,0.3988,100.0,0.5891,33.3,0.5734,0.4459,27.89
+Physical_Hybrid_TEST6,BioMesh_v3_3ch_BlackBox_AT,All_Defenses,6,0.3826,100.0,0.5943,33.3,0.5213,0.4327,22.66
+Physical_Hybrid_TEST6,BioMesh_v3_EyeBlack_BlackBox_AT,All_Defenses,6,0.4294,83.3,0.6125,0.0,0.5108,0.4046,37.48
+Physical_Hybrid_TEST6,BioMesh_v3_EB3ch_BlackBox_AT,All_Defenses,6,0.4,100.0,0.5905,16.7,0.4525,0.3839,33.06
+Physical_Hybrid_TEST6,BioMesh_v3_Adaptive_AT_PAD,All_Defenses,6,0.3578,100.0,0.4988,33.3,0.5356,0.4997,29.62
